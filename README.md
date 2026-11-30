@@ -1,5 +1,10 @@
 # Proposal: Entra ID-Compatible Enterprise Cloud Authentication Layer
 
+The initial Rust implementation now provides the minimal protocol subset for
+Himmelblau's CI-only `blaud` service. See [implementation and tests](IMPLEMENTATION.md).
+The proposal below describes the broader direction; it is not a list of currently
+implemented server features.
+
 ## Overview
 
 We propose the creation of a **modular, shared enterprise authentication layer** that implements Microsoft Entra ID-compatible protocols—including OAuth2 extensions, device trust, and Primary Refresh Token (PRT) issuance—based on the \[MS-OAPX] and \[MS-OAPXBC] specifications.
