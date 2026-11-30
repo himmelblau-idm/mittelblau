@@ -41,6 +41,15 @@ const DRS_AUDIENCES: &[&str] = &[
     "https://enrollment.manage.microsoft.com/",
 ];
 
+fn valid_pkce_challenge(value: &str) -> bool {
+    let valid_bytes = value.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c));
+    value.len() == 43 && valid_bytes
+}
+fn valid_pkce_verifier(value: &str) -> bool {
+    let valid_bytes = value.bytes().all(|c| c.is_ascii_alphanumeric() || b"-._~".contains(&c));
+    (43..=128).contains(&value.len()) && valid_bytes
+}
+
 pub(crate) fn now() -> Result<u64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
 }
@@ -171,7 +180,12 @@ impl ServerConfig {
         );
         for (index, client) in self.clients.iter().enumerate() {
             ensure!(!client.client_id.is_empty(), "empty registered client");
-            ensure!(!self.clients[..index].iter().any(|other| other.client_id == client.client_id), "duplicate registered client");
+            ensure!(
+                !self.clients[..index]
+                    .iter()
+                    .any(|other| other.client_id == client.client_id),
+                "duplicate registered client"
+            );
             for redirect in &client.redirect_uris {
                 let url = Url::parse(redirect)?;
                 ensure!(url.fragment().is_none(), "redirect fragment is not allowed");
@@ -399,23 +413,36 @@ impl EntraServer {
         )
     }
     fn client(&self, id: &str) -> Result<&ClientConfig> {
-        self.config.clients.iter().find(|c| c.client_id == id).context("unregistered client")
+        self.config
+            .clients
+            .iter()
+            .find(|c| c.client_id == id)
+            .context("unregistered client")
     }
     fn permissions(&self, selection: &Selection) -> Result<Vec<String>> {
         let client = self.client(&selection.client)?;
         let audience = selection.audience()?;
-        let allowed = client.permissions.iter().find(|(resource, _)| {
-            resource_id(resource) == resource_id(&audience)
-        }).map(|(_, permissions)| permissions).context("unconsented resource")?;
+        let allowed = client
+            .permissions
+            .iter()
+            .find(|(resource, _)| resource_id(resource) == resource_id(&audience))
+            .map(|(_, permissions)| permissions)
+            .context("unconsented resource")?;
         let mut requested = Vec::new();
         for scope in selection.scope.split_whitespace().filter(|s| {
-            !matches!(*s, "openid" | "profile" | "email" | "offline_access" | "aza" | "ugs")
+            !matches!(
+                *s,
+                "openid" | "profile" | "email" | "offline_access" | "aza" | "ugs"
+            )
         }) {
             let name = scope.rsplit_once('/').map_or(scope, |(_, name)| name);
             if name == ".default" {
                 requested.extend(allowed.iter().cloned());
             } else {
-                ensure!(allowed.iter().any(|value| value == name), "unconsented scope");
+                ensure!(
+                    allowed.iter().any(|value| value == name),
+                    "unconsented scope"
+                );
                 requested.push(name.to_string());
             }
         }
@@ -427,7 +454,10 @@ impl EntraServer {
     }
     fn validate_authorization(&self, selection: &Selection) -> Result<()> {
         let client = self.client(&selection.client)?;
-        ensure!(client.redirect_uris.contains(&selection.redirect), "unregistered redirect URI");
+        ensure!(
+            client.redirect_uris.contains(&selection.redirect),
+            "unregistered redirect URI"
+        );
         self.permissions(selection)?;
         Ok(())
     }
@@ -475,7 +505,12 @@ impl EntraServer {
             audiences.contains(&grant.selection.audience()?.as_str()),
             "wrong bearer audience"
         );
-        ensure!(self.permissions(&grant.selection)?.iter().any(|p| p == permission), "insufficient bearer permission");
+        ensure!(
+            self.permissions(&grant.selection)?
+                .iter()
+                .any(|p| p == permission),
+            "insufficient bearer permission"
+        );
         Ok(())
     }
     fn nonce(&mut self, value: &str) -> Result<()> {
@@ -675,6 +710,12 @@ impl EntraServer {
                         || selection.challenge_method.as_deref() == Some("S256"),
                     "S256 PKCE required"
                 );
+                if let Some(challenge) = &selection.challenge {
+                    ensure!(valid_pkce_challenge(challenge), "invalid S256 challenge");
+                } else {
+                    let no_method = selection.challenge_method.is_none();
+                    ensure!(no_method, "PKCE method requires a challenge");
+                }
                 if let Some(proof) = request.headers.get("x-ms-refreshtokencredential") {
                     let payload = self.proof(proof, Proof::Session)?;
                     self.nonce(field(&payload, "request_nonce")?)?;
@@ -781,7 +822,11 @@ impl EntraServer {
                 self.bearer(
                     request,
                     &[GRAPH, "00000003-0000-0000-c000-000000000000"],
-                    if groups { "GroupMember.Read.All" } else { "User.Read" },
+                    if groups {
+                        "GroupMember.Read.All"
+                    } else {
+                        "User.Read"
+                    },
                 )?;
                 if principal.is_some_and(|id| {
                     id != self.config.oid && !id.eq_ignore_ascii_case(&self.config.user)
@@ -851,9 +896,13 @@ impl EntraServer {
                     parameter(form, "client_id")? == selection.client,
                     "code client mismatch"
                 );
-                ensure!(parameter(form, "redirect_uri")? == selection.redirect, "code redirect mismatch");
+                ensure!(
+                    parameter(form, "redirect_uri")? == selection.redirect,
+                    "code redirect mismatch"
+                );
                 if let Some(challenge) = &selection.challenge {
                     let verifier = parameter(form, "code_verifier")?;
+                    ensure!(valid_pkce_verifier(verifier), "invalid PKCE verifier");
                     ensure!(
                         url64(&openssl::sha::sha256(verifier.as_bytes())) == *challenge,
                         "PKCE verification failed"
@@ -876,7 +925,10 @@ impl EntraServer {
                         .get("resource")
                         .cloned()
                         .unwrap_or_else(|| original.selection.resource.clone()),
-                    scope: form.get("scope").cloned().unwrap_or_else(|| original.selection.scope.clone()),
+                    scope: form
+                        .get("scope")
+                        .cloned()
+                        .unwrap_or_else(|| original.selection.scope.clone()),
                     client: client.to_string(),
                     ..Default::default()
                 };
@@ -953,11 +1005,23 @@ impl EntraServer {
                         "text/plain",
                     ));
                 }
-                let original = self.refresh.get(refresh).context("unknown enrollment refresh token")?;
+                let original = self
+                    .refresh
+                    .get(refresh)
+                    .context("unknown enrollment refresh token")?;
                 let client = field(&payload, "client_id")?;
-                ensure!(client == original.selection.client, "enrollment refresh client mismatch");
-                ensure!(self.client(client)?.allow_prt, "client cannot bootstrap a PRT");
-                ensure!(resource_id(&original.selection.audience()?) == DRS_AUDIENCES[0], "enrollment refresh requires a DRS grant");
+                ensure!(
+                    client == original.selection.client,
+                    "enrollment refresh client mismatch"
+                );
+                ensure!(
+                    self.client(client)?.allow_prt,
+                    "client cannot bootstrap a PRT"
+                );
+                ensure!(
+                    resource_id(&original.selection.audience()?) == DRS_AUDIENCES[0],
+                    "enrollment refresh requires a DRS grant"
+                );
                 Reply::json(self.prt()?)
             }
             // TODO: implement the remaining OAuth/Entra grant types.
@@ -998,7 +1062,11 @@ fn serve_requests(server: std::sync::Arc<Server>, backend: EntraServer) {
 }
 fn handle_incoming(mut incoming: tiny_http::Request, backend: &std::sync::Mutex<EntraServer>) {
     let mut body = Vec::new();
-    if let Err(error) = incoming.as_reader().take(1024 * 1024 + 1).read_to_end(&mut body) {
+    if let Err(error) = incoming
+        .as_reader()
+        .take(1024 * 1024 + 1)
+        .read_to_end(&mut body)
+    {
         eprintln!("request body read failed: {error}");
         let _ = incoming.respond(Response::empty(400));
         return;
@@ -1010,9 +1078,16 @@ fn handle_incoming(mut incoming: tiny_http::Request, backend: &std::sync::Mutex<
     let request = Request {
         method: incoming.method().as_str().into(),
         target: incoming.url().into(),
-        headers: incoming.headers().iter().map(|h| {
-            (h.field.as_str().to_string().to_lowercase(), h.value.as_str().to_string())
-        }).collect(),
+        headers: incoming
+            .headers()
+            .iter()
+            .map(|h| {
+                (
+                    h.field.as_str().to_string().to_lowercase(),
+                    h.value.as_str().to_string(),
+                )
+            })
+            .collect(),
         body,
     };
     let reply = match backend.lock() {
@@ -1107,7 +1182,12 @@ mod tests {
         ] {
             let reply = server.dispatch(&request(method, path, json!({}))).unwrap();
             assert_eq!(reply.status, 404);
-            assert!(server.events.iter().all(|e| e["event"] == "unexpected_request"));
+            assert!(
+                server
+                    .events
+                    .iter()
+                    .all(|e| e["event"] == "unexpected_request")
+            );
             assert!(server.sessions.is_empty() && server.codes.is_empty());
             assert!(server.access.is_empty() && server.refresh.is_empty());
             assert!(server.nonces.is_empty() && server.prts.is_empty());
@@ -1270,7 +1350,10 @@ mod tests {
         let form = HashMap::from([
             ("grant_type".into(), "authorization_code".into()),
             ("client_id".into(), "ci".into()),
-            ("redirect_uri".into(), "https://example.test/callback".into()),
+            (
+                "redirect_uri".into(),
+                "https://example.test/callback".into(),
+            ),
             ("code".into(), code),
         ]);
         backend.token_request(&form)?;
@@ -1361,6 +1444,13 @@ mod tests {
             ..Default::default()
         };
         server.code(selection.clone())?;
+        let authorize = request(
+            "GET",
+            "/common/oauth2/authorize?client_id=ci&redirect_uri=https://example.test/callback",
+            Value::Null,
+        );
+        assert_eq!(server.dispatch(&authorize)?.status, 200);
+        assert_eq!(server.sessions.len(), 1);
         server
             .nonces
             .insert("challenge".into(), server.time()? + 300);
@@ -1552,6 +1642,8 @@ mod tests {
             "client_id=ci&redirect_uri=https://example.test/callback&scope=Directory.ReadWrite.All",
             "client_id=ci&redirect_uri=https://example.test/callback&resource=https://unconsented.invalid",
             "client_id=ci&redirect_uri=https://example.test/callback&code_challenge=abc&code_challenge_method=plain",
+            "client_id=ci&redirect_uri=https://example.test/callback&code_challenge=abc&code_challenge_method=S256",
+            "client_id=ci&redirect_uri=https://example.test/callback&code_challenge_method=S256",
         ] {
             let reply = server.dispatch(&request(
                 "GET",
@@ -1574,7 +1666,10 @@ mod tests {
                 ("redirect_uri", "https://example.test/callback"),
                 ("state", "state+/value"),
                 ("nonce", "id-token-nonce"),
-                ("code_challenge", &url64(&openssl::sha::sha256(verifier.as_bytes()))),
+                (
+                    "code_challenge",
+                    &url64(&openssl::sha::sha256(verifier.as_bytes())),
+                ),
                 ("code_challenge_method", "S256"),
             ])
             .finish();
@@ -1586,7 +1681,12 @@ mod tests {
         assert_eq!(authorize.status, 200);
         let html = String::from_utf8(authorize.body)?;
         let bootstrap: Value = serde_json::from_str(
-            html.split_once("$Config=").unwrap().1.split_once(";\n").unwrap().0,
+            html.split_once("$Config=")
+                .unwrap()
+                .1
+                .split_once(";\n")
+                .unwrap()
+                .0,
         )?;
         let login = server.dispatch(&form_request(
             "/common/login",
@@ -1601,7 +1701,14 @@ mod tests {
             ],
         ))?;
         assert_eq!(login.status, 302);
-        let redirect = Url::parse(&login.headers.iter().find(|(k, _)| k == "Location").unwrap().1)?;
+        let redirect = Url::parse(
+            &login
+                .headers
+                .iter()
+                .find(|(k, _)| k == "Location")
+                .unwrap()
+                .1,
+        )?;
         let params: HashMap<_, _> = redirect.query_pairs().into_owned().collect();
         assert_eq!(params["state"], "state+/value");
         let response = server.dispatch(&form_request(
@@ -1623,7 +1730,9 @@ mod tests {
     #[test]
     fn refresh_permissions_follow_consent_and_graph_checks_scopes() -> Result<()> {
         let (_dir, mut server) = backend();
-        server.config.clients[0].permissions.insert(GRAPH.into(), vec!["User.Read".into()]);
+        server.config.clients[0]
+            .permissions
+            .insert(GRAPH.into(), vec!["User.Read".into()]);
         let token = server.token(&Selection {
             client: "ci".into(),
             resource: GRAPH.into(),
@@ -1631,12 +1740,24 @@ mod tests {
         })?;
         let refresh = field(&token, "refresh_token")?;
         let mut req = request("GET", "/v1.0/me/memberOf", Value::Null);
-        req.headers.insert("authorization".into(), format!("Bearer {}", field(&token, "access_token")?));
+        req.headers.insert(
+            "authorization".into(),
+            format!("Bearer {}", field(&token, "access_token")?),
+        );
         assert_eq!(server.dispatch(&req)?.status, 403);
-        for (scope, expected) in [("User.Read", 200), ("Directory.ReadWrite.All", 400), ("01cb2876-7ebd-4aa4-9cc9-d28bd4d359a9/.default", 200)] {
+        for (scope, expected) in [
+            ("User.Read", 200),
+            ("Directory.ReadWrite.All", 400),
+            ("01cb2876-7ebd-4aa4-9cc9-d28bd4d359a9/.default", 200),
+        ] {
             let reply = server.dispatch(&form_request(
                 "/common/oauth2/v2.0/token",
-                &[("grant_type", "refresh_token"), ("refresh_token", refresh), ("client_id", "ci"), ("scope", scope)],
+                &[
+                    ("grant_type", "refresh_token"),
+                    ("refresh_token", refresh),
+                    ("client_id", "ci"),
+                    ("scope", scope),
+                ],
             ))?;
             assert_eq!(reply.status, expected);
         }
@@ -1656,18 +1777,30 @@ mod tests {
             (DRS_AUDIENCES[0], "ci", true, 200),
         ] {
             server.config.clients[0].allow_prt = allowed;
-            let token = server.token(&Selection { client: "ci".into(), resource: resource.into(), ..Default::default() })?;
+            let token = server.token(&Selection {
+                client: "ci".into(),
+                resource: resource.into(),
+                ..Default::default()
+            })?;
             server.nonces.insert("enroll".into(), now()? + 300);
             let input = format!(
                 "{}.{}",
                 url64(br#"{"alg":"RS256"}"#),
-                url64(&serde_json::to_vec(&json!({"client_id":client,"request_nonce":"enroll","refresh_token":field(&token,"refresh_token")?}))?),
+                url64(&serde_json::to_vec(
+                    &json!({"client_id":client,"request_nonce":"enroll","refresh_token":field(&token,"refresh_token")?})
+                )?),
             );
             let mut signer = Signer::new(MessageDigest::sha256(), &private)?;
-            let proof = format!("{input}.{}", url64(&signer.sign_oneshot_to_vec(input.as_bytes())?));
+            let proof = format!(
+                "{input}.{}",
+                url64(&signer.sign_oneshot_to_vec(input.as_bytes())?)
+            );
             let reply = server.dispatch(&form_request(
                 "/common/oauth2/token",
-                &[("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"), ("request", &proof)],
+                &[
+                    ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
+                    ("request", &proof),
+                ],
             ))?;
             assert_eq!(reply.status, expected);
         }
@@ -1686,7 +1819,9 @@ mod tests {
             stalled.write_all(b"POST /common/login HTTP/1.1\r\nHost: login.microsoftonline.com\r\nContent-Length: 1048576\r\n\r\nx")?;
             let mut healthy = TcpStream::connect(address)?;
             healthy.set_read_timeout(Some(Duration::from_secs(5)))?;
-            healthy.write_all(b"GET / HTTP/1.1\r\nHost: login.microsoftonline.com\r\nConnection: close\r\n\r\n")?;
+            healthy.write_all(
+                b"GET / HTTP/1.1\r\nHost: login.microsoftonline.com\r\nConnection: close\r\n\r\n",
+            )?;
             let mut response = String::new();
             healthy.read_to_string(&mut response)?;
             assert!(response.starts_with("HTTP/1.1 200"), "{response}");

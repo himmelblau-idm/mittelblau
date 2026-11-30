@@ -66,8 +66,8 @@ through installed PAM/NSS, broker and native SSO components.
   tokens cannot authorize device registration, and DRS tokens cannot read Graph.
 - Refresh grants retain their client binding and expire after one day in this
   initial implementation. Successful redemption issues a replacement without
-  revoking the old token, matching Entra reuse behavior. Full permission/consent
-  evaluation and first-party client-family refresh behavior remain TODO.
+  revoking the old token, matching Entra reuse behavior. Each requested resource/scope must be consented in the configured client policy.
+  First-party client-family refresh behavior remains TODO.
 - Login sessions, challenges, authorization codes and PRTs have enforced expiry;
   `EntraServer::with_clock` allows deterministic expiry tests without sleeping.
 - RSA device/Hello proofs and HMAC session proofs have distinct expected types.
@@ -80,5 +80,25 @@ through installed PAM/NSS, broker and native SSO components.
 - Generated X.509 chains include key identifiers and are checked using OpenSSL's
   strict verification mode.
 
-These additions do not implement an application registry, redirect allowlists,
-full scope authorization, signing-key discovery/rotation, or durable state.
+Client registrations and consent are configured in memory; registration/consent
+management APIs, signing-key discovery/rotation, and durable state remain TODO.
+
+## Review hardening
+
+`ServerConfig.clients` lists registered public clients. Each `ClientConfig`
+contains exact redirect URIs, API audiences and consented delegated permissions,
+and whether that client may bootstrap a PRT. Authorization requests validate
+client, redirect, and consent before creating a session. Code redemption requires
+the original redirect and client. PKCE accepts S256 with RFC 7636 challenge and
+verifier syntax; legacy flows that do not advertise PKCE remain supported.
+
+Refreshes may target another consented resource, but cannot invent consent or
+switch clients. Non-v3 PRT bootstrap additionally requires the original client's
+DRS refresh grant and explicit PRT permission. Graph and enrollment endpoints
+enforce resource-specific delegated permissions as well as audience and expiry.
+
+Four request workers read bodies before taking the shared state lock. A stalled
+body therefore does not block all consumers; worker count is bounded. Body,
+response and diagnostic failures are isolated to the request. This worker pool
+does not provide per-connection read deadlines; production transport hardening
+beyond the current HTTPS implementation remains follow-up work.

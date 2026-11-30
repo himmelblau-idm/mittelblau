@@ -12,7 +12,8 @@ extended as more of the Entra protocols are supported.
 
 The normal library API is `mittelblau::server`. `EntraServer` processes protocol
 requests and `serve` runs its HTTPS transport. `ServerConfig` supplies the current
-single tenant/principal, TAP, identity IDs and service hostnames. Server behavior
+single tenant/principal, TAP, identity IDs, service hostnames and registered
+clients with exact redirect URIs and consented API permissions. Server behavior
 is available with the default Cargo features and does not depend on CI fixtures.
 
 The current state is in memory and supports one principal/device. Persistent
@@ -36,3 +37,4 @@ cargo test --locked --all-features
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo fmt --all -- --check
 ```
+
