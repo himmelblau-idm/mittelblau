@@ -42,11 +42,15 @@ const DRS_AUDIENCES: &[&str] = &[
 ];
 
 fn valid_pkce_challenge(value: &str) -> bool {
-    let valid_bytes = value.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c));
+    let valid_bytes = value
+        .bytes()
+        .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c));
     value.len() == 43 && valid_bytes
 }
 fn valid_pkce_verifier(value: &str) -> bool {
-    let valid_bytes = value.bytes().all(|c| c.is_ascii_alphanumeric() || b"-._~".contains(&c));
+    let valid_bytes = value
+        .bytes()
+        .all(|c| c.is_ascii_alphanumeric() || b"-._~".contains(&c));
     (43..=128).contains(&value.len()) && valid_bytes
 }
 
