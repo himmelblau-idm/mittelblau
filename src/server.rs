@@ -1141,7 +1141,8 @@ mod tests {
                     "/__cookie",
                     json!({"cookie":proof,"nonce":"a+/ b"})
                 ))?
-                .status == 200
+                .status
+                == 200
         );
         assert!(
             backend
