@@ -1,7 +1,7 @@
 //! Optional fixtures and observation/fault-injection helpers for downstream tests.
 //! Entra protocol implementation lives in `server` and is enabled by default.
 #[cfg(feature = "test-support")]
-use crate::server::{EntraServer, Reply, Request, field, now};
+use crate::server::{EntraServer, Proof, Reply, Request, field};
 use crate::{
     crypto::*,
     server::{self, ServerConfig, certificate},
@@ -41,6 +41,8 @@ pub fn fixture() -> ServerConfig {
         tap: TAP.into(),
         display_name: "CI Tux".into(),
         group_name: "ci-users".into(),
+        extra_groups: vec![("11111111-2222-4333-8444-555555555555".into(), "ci-unrelated".into())],
+        group_page_size: 1,
         hosts: HOSTS.iter().map(|v| v.to_string()).collect(),
     }
 }
@@ -105,7 +107,7 @@ impl EntraServer {
             }
             ("GET", "/__events") => return Ok(Some(Reply::json(json!(self.events))?)),
             ("POST", "/__cookie") => {
-                let value = self.proof(field(data, "cookie")?, None)?;
+                let value = self.proof(field(data, "cookie")?, Proof::Session)?;
                 if let Some(nonce) = data.get("nonce").and_then(Value::as_str) {
                     ensure!(
                         value.get("request_nonce").and_then(Value::as_str) == Some(nonce)
@@ -118,7 +120,7 @@ impl EntraServer {
                         .and_then(Value::as_u64)
                         .ok_or_else(|| anyhow::anyhow!("missing cookie time"))?;
                     ensure!(
-                        now()?.abs_diff(iat) < 120 && value.get("request_nonce").is_none(),
+                        self.time()?.abs_diff(iat) < 120 && value.get("request_nonce").is_none(),
                         "cookie time mismatch"
                     );
                 }
@@ -153,3 +155,4 @@ impl EntraServer {
         Ok(None)
     }
 }
+
