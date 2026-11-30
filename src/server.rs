@@ -863,7 +863,11 @@ impl EntraServer {
                     let selection = Selection {
                         scope: field(&payload, "scope")?.into(),
                         client: field(&payload, "client_id")?.into(),
-                        resource: GRAPH.into(),
+                        resource: payload
+                            .get("resource")
+                            .and_then(Value::as_str)
+                            .unwrap_or(GRAPH)
+                            .into(),
                         ..Default::default()
                     };
                     let result = self.token(&selection)?;
@@ -1389,6 +1393,56 @@ mod tests {
         let mut context = X509StoreContext::new()?;
         let chain = Stack::<X509>::new()?;
         assert!(context.init(&trust.build(), &leaf, &chain, |ctx| ctx.verify_cert())?);
+        Ok(())
+    }
+    #[test]
+    fn prt_v3_preserves_the_signed_resource_for_key_provisioning() -> Result<()> {
+        use openssl::symm::{Cipher, decrypt_aead};
+        let (_dir, mut server) = backend();
+        let secret = vec![1; 32];
+        server.prts.insert(
+            "prt".into(),
+            Prt {
+                secret: secret.clone(),
+                expires: now()? + 300,
+            },
+        );
+        server.nonces.insert("nonce".into(), now()? + 300);
+        let proof = session_proof(
+            &secret,
+            json!({
+                "refresh_token":"prt", "request_nonce":"nonce",
+                "iss":"29d9ed98-a469-4536-ade2-f981bc1d605e",
+                "aud":format!("https://{}/{}/oauth2/v2.0/token", HOSTS[0], server.config.tenant),
+                "grant_type":"refresh_token", "nbf":now()?, "exp":now()?+300,
+                "client_id":"ci", "scope":"openid",
+                "resource":"urn:ms-drs:enterpriseregistration.windows.net"
+            }),
+        )?;
+        let reply = server.dispatch(&form_request(
+            "/common/oauth2/v2.0/token",
+            &[
+                ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
+                ("prt_protocol_version", "3.0"),
+                ("request", &proof),
+            ],
+        ))?;
+        assert_eq!(reply.status, 200);
+        let compact = String::from_utf8(reply.body)?;
+        let parts: Vec<_> = compact.split('.').collect();
+        let header: Value = serde_json::from_slice(&unurl64(parts[0])?)?;
+        let key = derive(&secret, &unb64(field(&header, "ctx")?)?)?;
+        let plaintext = decrypt_aead(
+            Cipher::aes_256_gcm(),
+            &key,
+            Some(&unurl64(parts[2])?),
+            parts[0].as_bytes(),
+            &unurl64(parts[3])?,
+            &unurl64(parts[4])?,
+        )?;
+        let token: Value = serde_json::from_slice(&plaintext)?;
+        let (_, claims) = inspect_jwt(field(&token, "access_token")?)?;
+        assert_eq!(claims["aud"], DRS_AUDIENCES[1]);
         Ok(())
     }
 }
