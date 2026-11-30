@@ -14,10 +14,15 @@ use openssl::{
     pkey::{PKey, Private, Public},
     x509::{
         X509, X509NameBuilder, X509Req,
-        extension::{AuthorityKeyIdentifier, BasicConstraints, KeyUsage, SubjectAlternativeName, SubjectKeyIdentifier},
+        extension::{
+            AuthorityKeyIdentifier, BasicConstraints, KeyUsage, SubjectAlternativeName,
+            SubjectKeyIdentifier,
+        },
     },
 };
 use serde_json::{Value, json};
+#[cfg(feature = "test-support")]
+use std::path::PathBuf;
 use std::{
     collections::HashMap,
     fs,
@@ -27,10 +32,14 @@ use std::{
 };
 use tiny_http::{Header, Response, Server, SslConfig, StatusCode};
 use url::{Url, form_urlencoded};
-#[cfg(feature = "test-support")]
-use std::path::PathBuf;
 
 const GRAPH: &str = "https://graph.microsoft.com";
+const DRS_AUDIENCES: &[&str] = &[
+    "01cb2876-7ebd-4aa4-9cc9-d28bd4d359a9",
+    "urn:ms-drs:enterpriseregistration.windows.net",
+    "https://enrollment.manage.microsoft.com",
+    "https://enrollment.manage.microsoft.com/",
+];
 
 pub(crate) fn now() -> Result<u64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
@@ -97,10 +106,13 @@ pub(crate) fn certificate(
         let extension = san.build(&builder.x509v3_context(ca.map(|v| v.as_ref()), None))?;
         builder.append_extension(extension)?;
     }
-    let ski = SubjectKeyIdentifier::new().build(&builder.x509v3_context(ca.map(|v| v.as_ref()), None))?;
+    let ski =
+        SubjectKeyIdentifier::new().build(&builder.x509v3_context(ca.map(|v| v.as_ref()), None))?;
     builder.append_extension(ski)?;
     if ca.is_some() {
-        let aki = AuthorityKeyIdentifier::new().keyid(true).build(&builder.x509v3_context(ca.map(|v| v.as_ref()), None))?;
+        let aki = AuthorityKeyIdentifier::new()
+            .keyid(true)
+            .build(&builder.x509v3_context(ca.map(|v| v.as_ref()), None))?;
         builder.append_extension(aki)?;
     }
     builder.sign(signer, MessageDigest::sha256())?;
@@ -362,13 +374,23 @@ impl EntraServer {
         let login = format!("https://{}", self.config.hosts[0]);
         let refresh = handle()?;
         let expires = self.time()? + 3600;
-        self.refresh.insert(refresh.clone(), Grant {
-            selection: selection.clone(), expires: self.time()? + 86400,
-        });
+        self.refresh.insert(
+            refresh.clone(),
+            Grant {
+                selection: selection.clone(),
+                expires: self.time()? + 86400,
+            },
+        );
         let access=self.jwt(&json!({"name":self.config.display_name,"oid":self.config.oid,"upn":self.config.user,"tid":self.config.tenant,
             "amr":["ngcmfa"],"aud":selection.audience()?,"appid":selection.client,"scp":selection.scope,
             "iss":format!("{login}/{}/v2.0", self.config.tenant),"iat":self.time()?,"exp":self.time()?+3600}))?;
-        self.access.insert(access.clone(), Grant { selection: selection.clone(), expires });
+        self.access.insert(
+            access.clone(),
+            Grant {
+                selection: selection.clone(),
+                expires,
+            },
+        );
         let mut identity = self.identity(&selection.client)?;
         if let Some(nonce) = &selection.nonce {
             identity["nonce"] = json!(nonce);
@@ -380,15 +402,24 @@ impl EntraServer {
         )
     }
     fn bearer(&self, request: &Request, audiences: &[&str]) -> Result<()> {
-        let value = request.headers.get("authorization").context("missing bearer")?;
+        let value = request
+            .headers
+            .get("authorization")
+            .context("missing bearer")?;
         let token = value.strip_prefix("Bearer ").context("missing bearer")?;
         let grant = self.access.get(token).context("unissued bearer")?;
         ensure!(grant.expires > self.time()?, "expired bearer");
-        ensure!(audiences.contains(&grant.selection.audience()?.as_str()), "wrong bearer audience");
+        ensure!(
+            audiences.contains(&grant.selection.audience()?.as_str()),
+            "wrong bearer audience"
+        );
         Ok(())
     }
     fn nonce(&mut self, value: &str) -> Result<()> {
-        let expires = self.nonces.remove(value).context("unknown or reused nonce")?;
+        let expires = self
+            .nonces
+            .remove(value)
+            .context("unknown or reused nonce")?;
         ensure!(expires > self.time()?, "expired nonce");
         Ok(())
     }
@@ -414,7 +445,13 @@ impl EntraServer {
         let secret = random::<32>()?.to_vec();
         let handle = handle()?;
         let wrapped = session_jwe(&secret, transport)?;
-        self.prts.insert(handle.clone(), Prt { secret, expires: self.time()? + 86400 });
+        self.prts.insert(
+            handle.clone(),
+            Prt {
+                secret,
+                expires: self.time()? + 86400,
+            },
+        );
         self.event("prt_issued")?;
         Ok(
             json!({"token_type":"Bearer","expires_in":"86400","ext_expires_in":"0",
@@ -430,7 +467,13 @@ impl EntraServer {
         if let Some(state) = &selection.state {
             url.query_pairs_mut().append_pair("state", state);
         }
-        self.codes.insert(code, Grant { selection, expires: self.time()? + 300 });
+        self.codes.insert(
+            code,
+            Grant {
+                selection,
+                expires: self.time()? + 300,
+            },
+        );
         Ok(url.into())
     }
     pub fn dispatch(&mut self, request: &Request) -> Result<Reply> {
@@ -450,27 +493,47 @@ impl EntraServer {
                 let graph = path.starts_with("/v1.0/");
                 let bearer_error = message.contains("bearer");
                 if graph {
-                    let status = if bearer_error { 401 } else if message.starts_with("TODO:") { 404 } else { 400 };
+                    let status = if bearer_error {
+                        401
+                    } else if message.starts_with("TODO:") {
+                        404
+                    } else {
+                        400
+                    };
                     let mut reply = Reply::json(json!({"error": {
                         "code": if status == 401 { "InvalidAuthenticationToken" } else { "BadRequest" },
                         "message": "Request rejected"
                     }}))?;
                     reply.status = status;
                     if status == 401 {
-                        reply.headers.push(("WWW-Authenticate".into(), "Bearer".into()));
+                        reply
+                            .headers
+                            .push(("WWW-Authenticate".into(), "Bearer".into()));
                     }
                     return Ok(reply);
                 }
                 let mut reply = Reply::rejected(90014)?;
-                reply.status = if unknown { 404 } else if bearer_error { 401 } else { 400 };
-                let code = if message == "TODO: unsupported grant" { "unsupported_grant_type" }
-                    else if message.starts_with("missing ") { "invalid_request" }
-                    else { "invalid_grant" };
+                reply.status = if unknown {
+                    404
+                } else if bearer_error {
+                    401
+                } else {
+                    400
+                };
+                let code = if message == "TODO: unsupported grant" {
+                    "unsupported_grant_type"
+                } else if message.starts_with("missing ") {
+                    "invalid_request"
+                } else {
+                    "invalid_grant"
+                };
                 let mut body: Value = serde_json::from_slice(&reply.body)?;
                 body["error"] = json!(code);
                 reply.body = serde_json::to_vec(&body)?;
                 if bearer_error {
-                    reply.headers.push(("WWW-Authenticate".into(), "Bearer".into()));
+                    reply
+                        .headers
+                        .push(("WWW-Authenticate".into(), "Bearer".into()));
                 }
                 Ok(reply)
             }
@@ -521,7 +584,7 @@ impl EntraServer {
                 )
             }
             ("GET", p) if p.ends_with("/Discover") => {
-                self.bearer(request, &["01cb2876-7ebd-4aa4-9cc9-d28bd4d359a9", "urn:ms-drs:enterpriseregistration.windows.net"])?;
+                self.bearer(request, DRS_AUDIENCES)?;
                 Reply::json(
                     json!({"DeviceJoinService":{"JoinEndpoint":format!("{drs}/EnrollmentServer/device/"),"ServiceVersion":"2.0"},
                     "KeyProvisioningService":{"KeyProvisionEndpoint":format!("{drs}/EnrollmentServer/key/"),"ServiceVersion":"1.0"}}),
@@ -529,13 +592,26 @@ impl EntraServer {
             }
             ("GET", p) if p.to_lowercase().ends_with("/authorize") => {
                 let selection = Selection::from_query(&query)?;
-                ensure!(selection.challenge_method.as_deref().is_none_or(|v| v == "S256"), "unsupported PKCE method");
-                ensure!(selection.challenge.is_none() || selection.challenge_method.as_deref() == Some("S256"), "S256 PKCE required");
+                ensure!(
+                    selection
+                        .challenge_method
+                        .as_deref()
+                        .is_none_or(|v| v == "S256"),
+                    "unsupported PKCE method"
+                );
+                ensure!(
+                    selection.challenge.is_none()
+                        || selection.challenge_method.as_deref() == Some("S256"),
+                    "S256 PKCE required"
+                );
                 if let Some(proof) = request.headers.get("x-ms-refreshtokencredential") {
                     let payload = self.proof(proof, Proof::Session)?;
                     self.nonce(field(&payload, "request_nonce")?)?;
                     if let Some(proof) = request.headers.get("x-ms-devicecredential") {
-                        self.proof(proof, Proof::Rsa(self.device.as_ref().context("unregistered device")?))?;
+                        self.proof(
+                            proof,
+                            Proof::Rsa(self.device.as_ref().context("unregistered device")?),
+                        )?;
                     }
                     return Ok(Reply::redirect(self.code(selection)?));
                 }
@@ -595,7 +671,7 @@ impl EntraServer {
             }
             ("POST", p) if p.to_lowercase().ends_with("/token") => self.token_request(&form),
             ("POST", "/EnrollmentServer/device/") => {
-                self.bearer(request, &["01cb2876-7ebd-4aa4-9cc9-d28bd4d359a9", "urn:ms-drs:enterpriseregistration.windows.net"])?;
+                self.bearer(request, DRS_AUDIENCES)?;
                 let csr = X509Req::from_der(&unb64(field(&data["CertificateRequest"], "Data")?)?)?;
                 let public = csr.public_key()?;
                 ensure!(csr.verify(&public)?, "invalid CSR");
@@ -613,7 +689,7 @@ impl EntraServer {
                 Reply::json(json!({"Certificate":{"RawBody":b64(&cert.to_der()?)}}))
             }
             ("POST", "/EnrollmentServer/key/") => {
-                self.bearer(request, &["01cb2876-7ebd-4aa4-9cc9-d28bd4d359a9", "urn:ms-drs:enterpriseregistration.windows.net"])?;
+                self.bearer(request, DRS_AUDIENCES)?;
                 self.hello = Some(rsa_blob(field(&data, "kngc")?)?);
                 self.event("hello_registered")?;
                 Reply::json(json!({}))
@@ -643,9 +719,15 @@ impl EntraServer {
                     self.event("groups_read")?;
                     let mut memberships = self.config.extra_groups.clone();
                     memberships.push((self.config.group.clone(), self.config.group_name.clone()));
-                    let start = query.get("$skiptoken").map(|v| v.parse::<usize>()).transpose()?.unwrap_or(0);
+                    let start = query
+                        .get("$skiptoken")
+                        .map(|v| v.parse::<usize>())
+                        .transpose()?
+                        .unwrap_or(0);
                     ensure!(start <= memberships.len(), "invalid page cursor");
-                    let end = start.saturating_add(self.config.group_page_size).min(memberships.len());
+                    let end = start
+                        .saturating_add(self.config.group_page_size)
+                        .min(memberships.len());
                     let page: Vec<Value> = memberships[start..end].iter().map(|(id, name)| {
                         json!({"@odata.type":"#microsoft.graph.group","id":id,"displayName":name,"securityEnabled":true})
                     }).collect();
@@ -657,7 +739,8 @@ impl EntraServer {
                                 next.query_pairs_mut().append_pair(key, value);
                             }
                         }
-                        next.query_pairs_mut().append_pair("$skiptoken", &end.to_string());
+                        next.query_pairs_mut()
+                            .append_pair("$skiptoken", &end.to_string());
                         result["@odata.nextLink"] = json!(next.as_str());
                     }
                     Reply::json(result)
@@ -704,9 +787,15 @@ impl EntraServer {
                 Reply::json(self.token(&selection)?)
             }
             "refresh_token" => {
-                let original = self.refresh.get(parameter(form, "refresh_token")?).context("unknown refresh token")?;
+                let original = self
+                    .refresh
+                    .get(parameter(form, "refresh_token")?)
+                    .context("unknown refresh token")?;
                 let client = parameter(form, "client_id")?;
-                ensure!(!client.is_empty() && client == original.selection.client, "refresh client mismatch");
+                ensure!(
+                    !client.is_empty() && client == original.selection.client,
+                    "refresh client mismatch"
+                );
                 let selection = Selection {
                     resource: form
                         .get("resource")
@@ -728,7 +817,10 @@ impl EntraServer {
                 let payload = self.proof(parameter(form, "request")?, key)?;
                 self.nonce(field(&payload, "request_nonce")?)?;
                 if let Some(assertion) = payload.get("assertion").and_then(Value::as_str) {
-                    let assertion = self.proof(assertion, Proof::Rsa(self.hello.as_ref().context("unregistered Hello key")?))?;
+                    let assertion = self.proof(
+                        assertion,
+                        Proof::Rsa(self.hello.as_ref().context("unregistered Hello key")?),
+                    )?;
                     ensure!(
                         field(&assertion, "iss")?.eq_ignore_ascii_case(&self.config.user),
                         "Hello identity mismatch"
@@ -762,7 +854,12 @@ impl EntraServer {
                                 .is_some_and(|nbf| self.time().is_ok_and(|time| nbf <= time + 300)),
                         "expired or premature PRT v3 proof"
                     );
-                    let secret = self.prts.get(refresh).context("unknown PRT")?.secret.clone();
+                    let secret = self
+                        .prts
+                        .get(refresh)
+                        .context("unknown PRT")?
+                        .secret
+                        .clone();
                     let selection = Selection {
                         scope: field(&payload, "scope")?.into(),
                         client: field(&payload, "client_id")?.into(),
@@ -912,7 +1009,12 @@ mod tests {
         ] {
             let reply = server.dispatch(&request(method, path, json!({}))).unwrap();
             assert_eq!(reply.status, 404);
-            assert!(server.events.iter().all(|e| e["event"] == "unexpected_request"));
+            assert!(
+                server
+                    .events
+                    .iter()
+                    .all(|e| e["event"] == "unexpected_request")
+            );
         }
     }
 
@@ -971,19 +1073,37 @@ mod tests {
     #[test]
     fn unsupported_routes_and_password_authentication_fail() {
         let (_dir, mut backend) = backend();
-        assert_eq!(backend.dispatch(&request("GET", "/unsupported", Value::Null)).unwrap().status, 404);
+        assert_eq!(
+            backend
+                .dispatch(&request("GET", "/unsupported", Value::Null))
+                .unwrap()
+                .status,
+            404
+        );
         assert!(
             backend
                 .token_request(&HashMap::from([("grant_type".into(), "password".into())]))
                 .is_err()
         );
-        assert_eq!(backend.dispatch(&request("POST", "/EnrollmentServer/device/", json!({}))).unwrap().status, 401);
+        assert_eq!(
+            backend
+                .dispatch(&request("POST", "/EnrollmentServer/device/", json!({})))
+                .unwrap()
+                .status,
+            401
+        );
     }
     #[test]
     fn session_proofs_cannot_substitute_for_registered_device_or_hello_signatures() -> Result<()> {
         let (_dir, mut backend) = backend();
         let secret = random::<32>()?.to_vec();
-        backend.prts.insert("ci-prt".into(), Prt { secret: secret.clone(), expires: now()? + 300 });
+        backend.prts.insert(
+            "ci-prt".into(),
+            Prt {
+                secret: secret.clone(),
+                expires: now()? + 300,
+            },
+        );
         let proof = session_proof(&secret, json!({"refresh_token":"ci-prt","iat":now()?}))?;
         assert!(backend.proof(&proof, Proof::Session).is_ok());
         let private = certificate_key()?;
@@ -999,7 +1119,13 @@ mod tests {
     fn cookie_proof_is_checked_before_nonce_or_time_is_trusted() -> Result<()> {
         let (_dir, mut backend) = backend();
         let secret = random::<32>()?.to_vec();
-        backend.prts.insert("ci-prt".into(), Prt { secret: secret.clone(), expires: now()? + 300 });
+        backend.prts.insert(
+            "ci-prt".into(),
+            Prt {
+                secret: secret.clone(),
+                expires: now()? + 300,
+            },
+        );
         let proof = session_proof(
             &secret,
             json!({"refresh_token":"ci-prt","request_nonce":"a+/ b"}),
@@ -1010,8 +1136,8 @@ mod tests {
                     "POST",
                     "/__cookie",
                     json!({"cookie":proof,"nonce":"a+/ b"})
-                ))
-                .is_ok()
+                ))?
+                .status == 200
         );
         assert!(
             backend
@@ -1020,7 +1146,8 @@ mod tests {
                     "/__cookie",
                     json!({"cookie":proof,"nonce":"wrong"})
                 ))?
-                .status >= 400
+                .status
+                >= 400
         );
         Ok(())
     }
@@ -1056,9 +1183,15 @@ mod tests {
             target: target.into(),
             headers: HashMap::from([
                 ("host".into(), HOSTS[0].into()),
-                ("content-type".into(), "application/x-www-form-urlencoded".into()),
+                (
+                    "content-type".into(),
+                    "application/x-www-form-urlencoded".into(),
+                ),
             ]),
-            body: form_urlencoded::Serializer::new(String::new()).extend_pairs(fields.iter().copied()).finish().into_bytes(),
+            body: form_urlencoded::Serializer::new(String::new())
+                .extend_pairs(fields.iter().copied())
+                .finish()
+                .into_bytes(),
         }
     }
     #[test]
@@ -1078,8 +1211,15 @@ mod tests {
             })?;
             let url = Url::parse(&redirect)?;
             let query: HashMap<_, _> = url.query_pairs().into_owned().collect();
-            assert_eq!(query.get("state").map(String::as_str), Some("escaped+state/value"));
-            let mut fields = vec![("grant_type", "authorization_code"), ("client_id", "ci"), ("code", query["code"].as_str())];
+            assert_eq!(
+                query.get("state").map(String::as_str),
+                Some("escaped+state/value")
+            );
+            let mut fields = vec![
+                ("grant_type", "authorization_code"),
+                ("client_id", "ci"),
+                ("code", query["code"].as_str()),
+            ];
             if let Some(value) = supplied {
                 fields.push(("code_verifier", value));
             }
@@ -1089,7 +1229,12 @@ mod tests {
                 let response: Value = serde_json::from_slice(&reply.body)?;
                 let (_, identity) = inspect_jwt(field(&response, "id_token")?)?;
                 assert_eq!(identity["nonce"], "oidc-nonce");
-                assert_eq!(server.dispatch(&form_request("/common/oauth2/v2.0/token", &fields))?.status, 400);
+                assert_eq!(
+                    server
+                        .dispatch(&form_request("/common/oauth2/v2.0/token", &fields))?
+                        .status,
+                    400
+                );
             } else {
                 assert_eq!(reply.status, 400);
             }
@@ -1098,16 +1243,34 @@ mod tests {
     }
     #[test]
     fn expiry_uses_injected_time_for_codes_challenges_tokens_and_prts() -> Result<()> {
-        use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        };
         let (dir, _) = backend();
         let time = Arc::new(AtomicU64::new(now()?));
         let clock = time.clone();
-        let mut server = EntraServer::with_clock(dir.path(), fixture(), move || Ok(clock.load(Ordering::SeqCst)))?;
-        let selection = Selection { client: "ci".into(), resource: GRAPH.into(), redirect: "https://example.test/callback".into(), ..Default::default() };
+        let mut server = EntraServer::with_clock(dir.path(), fixture(), move || {
+            Ok(clock.load(Ordering::SeqCst))
+        })?;
+        let selection = Selection {
+            client: "ci".into(),
+            resource: GRAPH.into(),
+            redirect: "https://example.test/callback".into(),
+            ..Default::default()
+        };
         server.code(selection.clone())?;
-        server.nonces.insert("challenge".into(), server.time()? + 300);
+        server
+            .nonces
+            .insert("challenge".into(), server.time()? + 300);
         let tokens = server.token(&selection)?;
-        server.prts.insert("prt".into(), Prt { secret: vec![1; 32], expires: server.time()? + 86400 });
+        server.prts.insert(
+            "prt".into(),
+            Prt {
+                secret: vec![1; 32],
+                expires: server.time()? + 86400,
+            },
+        );
         time.fetch_add(300, Ordering::SeqCst);
         server.expire()?;
         assert!(server.codes.is_empty());
@@ -1115,7 +1278,10 @@ mod tests {
         assert_eq!(server.access.len(), 1);
         time.fetch_add(3300, Ordering::SeqCst);
         let mut req = request("GET", "/v1.0/me", Value::Null);
-        req.headers.insert("authorization".into(), format!("Bearer {}", field(&tokens, "access_token")?));
+        req.headers.insert(
+            "authorization".into(),
+            format!("Bearer {}", field(&tokens, "access_token")?),
+        );
         assert_eq!(server.dispatch(&req)?.status, 401);
         time.fetch_add(86400, Ordering::SeqCst);
         server.expire()?;
@@ -1126,9 +1292,16 @@ mod tests {
     fn bearer_is_bound_to_the_service_and_graph_membership_is_paginated() -> Result<()> {
         let (_dir, mut server) = backend();
         for (resource, expected) in [(GRAPH, 200), ("01cb2876-7ebd-4aa4-9cc9-d28bd4d359a9", 401)] {
-            let token = server.token(&Selection { client: "ci".into(), resource: resource.into(), ..Default::default() })?;
+            let token = server.token(&Selection {
+                client: "ci".into(),
+                resource: resource.into(),
+                ..Default::default()
+            })?;
             let mut req = request("GET", "/v1.0/me/memberOf", Value::Null);
-            req.headers.insert("authorization".into(), format!("Bearer {}", field(&token, "access_token")?));
+            req.headers.insert(
+                "authorization".into(),
+                format!("Bearer {}", field(&token, "access_token")?),
+            );
             let reply = server.dispatch(&req)?;
             assert_eq!(reply.status, expected);
             if expected == 200 {
@@ -1146,10 +1319,21 @@ mod tests {
     #[test]
     fn refresh_is_client_bound_but_reuse_does_not_revoke_it() -> Result<()> {
         let (_dir, mut server) = backend();
-        let token = server.token(&Selection { client: "ci".into(), resource: GRAPH.into(), ..Default::default() })?;
+        let token = server.token(&Selection {
+            client: "ci".into(),
+            resource: GRAPH.into(),
+            ..Default::default()
+        })?;
         let refresh = field(&token, "refresh_token")?;
         for (client, expected) in [("other", 400), ("ci", 200), ("ci", 200)] {
-            let reply = server.dispatch(&form_request("/common/oauth2/token", &[("grant_type", "refresh_token"), ("client_id", client), ("refresh_token", refresh)]))?;
+            let reply = server.dispatch(&form_request(
+                "/common/oauth2/token",
+                &[
+                    ("grant_type", "refresh_token"),
+                    ("client_id", client),
+                    ("refresh_token", refresh),
+                ],
+            ))?;
             assert_eq!(reply.status, expected);
         }
         Ok(())
@@ -1158,18 +1342,45 @@ mod tests {
     fn unregistered_hello_cannot_be_replaced_with_a_prt_session_proof() -> Result<()> {
         let (_dir, mut server) = backend();
         let secret = vec![1; 32];
-        server.prts.insert("prt".into(), Prt { secret: secret.clone(), expires: now()? + 300 });
+        server.prts.insert(
+            "prt".into(),
+            Prt {
+                secret: secret.clone(),
+                expires: now()? + 300,
+            },
+        );
         server.nonces.insert("outer".into(), now()? + 300);
-        let assertion = session_proof(&secret, json!({"refresh_token":"prt","iss":USER,"aud":"common","exp":now()?+300,"request_nonce":"inner"}))?;
-        let proof = session_proof(&secret, json!({"refresh_token":"prt","request_nonce":"outer","assertion":assertion}))?;
-        let reply = server.dispatch(&form_request("/common/oauth2/token", &[("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"), ("prt_protocol_version", "3.0"), ("request", &proof)]))?;
+        let assertion = session_proof(
+            &secret,
+            json!({"refresh_token":"prt","iss":USER,"aud":"common","exp":now()?+300,"request_nonce":"inner"}),
+        )?;
+        let proof = session_proof(
+            &secret,
+            json!({"refresh_token":"prt","request_nonce":"outer","assertion":assertion}),
+        )?;
+        let reply = server.dispatch(&form_request(
+            "/common/oauth2/token",
+            &[
+                ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
+                ("prt_protocol_version", "3.0"),
+                ("request", &proof),
+            ],
+        ))?;
         assert_eq!(reply.status, 400);
-        assert!(!server.events.iter().any(|e| e["event"] == "hello_authenticated"));
+        assert!(
+            !server
+                .events
+                .iter()
+                .any(|e| e["event"] == "hello_authenticated")
+        );
         Ok(())
     }
     #[test]
     fn generated_chain_passes_strict_x509_validation() -> Result<()> {
-        use openssl::{stack::Stack, x509::{X509StoreContext, store::X509StoreBuilder, verify::X509VerifyFlags}};
+        use openssl::{
+            stack::Stack,
+            x509::{X509StoreContext, store::X509StoreBuilder, verify::X509VerifyFlags},
+        };
         let (dir, _) = backend();
         let mut trust = X509StoreBuilder::new()?;
         trust.add_cert(X509::from_pem(&fs::read(dir.path().join("ca.pem"))?)?)?;
@@ -1180,6 +1391,4 @@ mod tests {
         assert!(context.init(&trust.build(), &leaf, &chain, |ctx| ctx.verify_cert())?);
         Ok(())
     }
-
 }
-

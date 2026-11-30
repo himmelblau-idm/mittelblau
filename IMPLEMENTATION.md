@@ -24,7 +24,7 @@ The caller supplies CA/TLS material and `ServerConfig`.
 - OpenSSL handles X.509 CSR/certificate and HTTPS operations. Device certificates
   bind the submitted CSR public key. Hello proofs use the registered Hello key;
   PRT session secrets are encrypted to the registered transport key.
-- Challenges and authorization codes are consumed once. Issued bearer tokens,
+- Challenges and authorization codes expire after five minutes and are consumed once. Issued bearer tokens,
   proof algorithm types, token audience/client binding, Hello assertions, and
   PRT v3 issuer/audience/validity are checked by the implemented protocol paths.
 
@@ -47,7 +47,7 @@ in the same Entra-compatible implementation.
 Himmelblau owns the CI-only `blaud` executable and service. It consumes this server
 with `test-support` enabled. `test_support` provides the synthetic identity,
 temporary CA/TLS material, fixture metadata, fault injection (`/__control`),
-events (`/__events`) and cookie verification (`/__cookie`) used by that harness.
+bounded events (`/__events`) and cookie verification (`/__cookie`) used by that harness.
 The normal build excludes these interfaces and fixture credentials.
 
 Tests cover default server configuration, exclusion of test endpoints, real
@@ -56,3 +56,29 @@ RSA-OAEP/GCM decryption, tampering and algorithm confusion, cookie nonce binding
 single-use artifacts and token audiences. Both the normal build and the build
 with test support are tested in CI. Himmelblau tests the protocol implementation
 through installed PAM/NSS, broker and native SSO components.
+
+
+## Protocol checks added for CI
+
+- OAuth state is echoed on TAP redirects; OIDC nonce is carried into ID tokens.
+  Advertised PKCE uses S256 and requires the matching verifier at redemption.
+- Issued bearer tokens carry an enforced audience and one-hour expiry. Graph
+  tokens cannot authorize device registration, and DRS tokens cannot read Graph.
+- Refresh grants retain their client binding and expire after one day in this
+  initial implementation. Successful redemption issues a replacement without
+  revoking the old token, matching Entra reuse behavior. Full permission/consent
+  evaluation and first-party client-family refresh behavior remain TODO.
+- Login sessions, challenges, authorization codes and PRTs have enforced expiry;
+  `EntraServer::with_clock` allows deterministic expiry tests without sleeping.
+- RSA device/Hello proofs and HMAC session proofs have distinct expected types.
+  An absent registered key cannot fall back to accepting a session proof.
+- Group membership supports pagination. Configuration supplies additional groups
+  and a page size; the CI fixture places its allowed group on the second page.
+- Dispatch returns HTTP errors for unsupported paths/grants and Graph bearer
+  rejection. Test event file writes are bounded and nonfatal, and are compiled
+  out of the normal build. Disconnected request bodies do not stop the listener.
+- Generated X.509 chains include key identifiers and are checked using OpenSSL's
+  strict verification mode.
+
+These additions do not implement an application registry, redirect allowlists,
+full scope authorization, signing-key discovery/rotation, or durable state.

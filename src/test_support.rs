@@ -41,7 +41,10 @@ pub fn fixture() -> ServerConfig {
         tap: TAP.into(),
         display_name: "CI Tux".into(),
         group_name: "ci-users".into(),
-        extra_groups: vec![("11111111-2222-4333-8444-555555555555".into(), "ci-unrelated".into())],
+        extra_groups: vec![(
+            "11111111-2222-4333-8444-555555555555".into(),
+            "ci-unrelated".into(),
+        )],
         group_page_size: 1,
         hosts: HOSTS.iter().map(|v| v.to_string()).collect(),
     }
@@ -155,4 +158,3 @@ impl EntraServer {
         Ok(None)
     }
 }
-
