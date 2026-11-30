@@ -552,6 +552,7 @@ impl EntraServer {
                         context,
                         canary,
                         selection,
+                        expires: self.time()? + 300,
                     },
                 );
                 Ok(Reply::text(
@@ -1175,7 +1176,8 @@ mod tests {
         trust.set_flags(X509VerifyFlags::X509_STRICT)?;
         let leaf = X509::from_pem(&fs::read(dir.path().join("server.pem"))?)?;
         let mut context = X509StoreContext::new()?;
-        assert!(context.init(&trust.build(), &leaf, &Stack::new()?, |ctx| ctx.verify_cert())?);
+        let chain = Stack::<X509>::new()?;
+        assert!(context.init(&trust.build(), &leaf, &chain, |ctx| ctx.verify_cert())?);
         Ok(())
     }
 
