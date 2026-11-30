@@ -4,7 +4,7 @@
 use crate::server::{EntraServer, Proof, Reply, Request, field};
 use crate::{
     crypto::*,
-    server::{self, ServerConfig, certificate},
+    server::{self, ClientConfig, ServerConfig, certificate},
 };
 use anyhow::Result;
 #[cfg(feature = "test-support")]
@@ -47,6 +47,28 @@ pub fn fixture() -> ServerConfig {
         )],
         group_page_size: 1,
         hosts: HOSTS.iter().map(|v| v.to_string()).collect(),
+        clients: [
+            "ci", "client", "29d9ed98-a469-4536-ade2-f981bc1d605e",
+            "b743a22d-6705-4147-8670-d92fa515ee2b", "d7b530a4-7680-4c23-a8bf-c52c121d2e87",
+        ].into_iter().map(|id| ClientConfig {
+            client_id: id.into(),
+            redirect_uris: if matches!(id, "ci" | "client") {
+                vec!["https://example.test/callback".into()]
+            } else {
+                vec![
+                    "https://login.microsoftonline.com/common/oauth2/nativeclient".into(),
+                    "ms-aadj-redir://auth/drs".into(),
+                    "msauth://Microsoft.AAD.BrokerPlugin".into(),
+                    "companyportal://com.microsoft.CompanyPortal".into(),
+                    "himmelblau://Himmelblau.EntraId.BrokerPlugin".into(),
+                ]
+            },
+            permissions: std::collections::HashMap::from([
+                ("https://graph.microsoft.com".into(), vec!["User.Read".into(), "GroupMember.Read.All".into()]),
+                ("01cb2876-7ebd-4aa4-9cc9-d28bd4d359a9".into(), vec!["user_impersonation".into()]),
+            ]),
+            allow_prt: matches!(id, "ci" | "29d9ed98-a469-4536-ade2-f981bc1d605e"),
+        }).collect(),
     }
 }
 /// Generate fresh CI-only CA/TLS material and the fixture's public configuration.
