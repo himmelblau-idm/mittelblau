@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 
-//! Shared cryptographic building blocks for Entra-compatible services.
+//! Mittelblau: an Entra ID-compatible server implementation.
 //!
-//! The optional `ci` module is a synthetic, deliberately incomplete protocol
-//! backend for downstream integration tests. It is not an identity provider.
-
+//! The currently implemented protocol subset is exposed through `server`.
+//! Additional Entra protocols, directory integration and durable storage are TODO.
 pub mod crypto;
+pub mod server;
 
-#[cfg(feature = "ci")]
-pub mod ci;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;

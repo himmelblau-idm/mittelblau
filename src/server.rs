@@ -1,7 +1,8 @@
-//! A minimal synthetic backend for TAP, device registration, Hello and PRT CI.
+//! Entra ID-compatible authentication server implementation.
 //!
-//! The wire operations use real cryptography. Identity data and TAP validation
-//! deliberately use a single fixed fixture. This module is not a production IdP.
+//! Currently supports a single configured tenant/principal, TAP authentication,
+//! device registration, Hello keys and PRT/token exchanges. Directory backends,
+//! durable state and additional Entra protocols are TODO.
 
 use crate::crypto::*;
 use anyhow::{Context, Result, bail, ensure};
@@ -21,51 +22,35 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     io::Read,
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 use tiny_http::{Header, Response, Server, SslConfig, StatusCode};
 use url::{Url, form_urlencoded};
 
-pub const DOMAIN: &str = "example.test";
-pub const USER: &str = "tux@example.test";
-pub const TENANT: &str = "6973bb37-65f8-440e-b39e-dd57da64f6cf";
-pub const OID: &str = "d0f8b3a7-1c2e-4f5a-9b6c-7d8e9f0a1b2c";
-pub const GROUP: &str = "9921a5b0-a2b7-4fcb-a61e-20525f341d60";
-pub const DEVICE: &str = "f1a8af55-bccb-4315-bc61-cd713d950dc1";
-pub const TAP: &str = "CI-Temporary-Access-Pass";
-pub const HOSTS: [&str; 4] = [
-    "login.microsoftonline.com",
-    "enterpriseregistration.windows.net",
-    "graph.microsoft.com",
-    "odc.officeapps.live.com",
-];
-const LOGIN: &str = "https://login.microsoftonline.com";
-const DRS: &str = "https://enterpriseregistration.windows.net";
 const GRAPH: &str = "https://graph.microsoft.com";
 
-fn now() -> Result<u64> {
+pub(crate) fn now() -> Result<u64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
 }
-fn field<'a>(v: &'a Value, name: &str) -> Result<&'a str> {
+pub(crate) fn field<'a>(v: &'a Value, name: &str) -> Result<&'a str> {
     v.get(name)
         .and_then(Value::as_str)
         .with_context(|| format!("missing {name}"))
 }
-fn parameter<'a>(v: &'a HashMap<String, String>, name: &str) -> Result<&'a str> {
+pub(crate) fn parameter<'a>(v: &'a HashMap<String, String>, name: &str) -> Result<&'a str> {
     v.get(name)
         .map(String::as_str)
         .with_context(|| format!("missing {name}"))
 }
 
-fn certificate(
+pub(crate) fn certificate(
     key: &PKey<Public>,
     ca: Option<&X509>,
     signer: &PKey<Private>,
     cn: &str,
     root: bool,
-    tls: bool,
+    hosts: &[String],
 ) -> Result<X509> {
     let mut name = X509NameBuilder::new()?;
     name.append_entry_by_text("CN", cn)?;
@@ -102,9 +87,9 @@ fn certificate(
                 .build()?,
         )?;
     }
-    if tls {
+    if !hosts.is_empty() {
         let mut san = SubjectAlternativeName::new();
-        for host in HOSTS {
+        for host in hosts {
             san.dns(host);
         }
         let extension = san.build(&builder.x509v3_context(ca.map(|v| v.as_ref()), None))?;
@@ -114,38 +99,40 @@ fn certificate(
     Ok(builder.build())
 }
 
-/// Generate fresh CI-only CA/TLS material and the fixture's public configuration.
-pub fn make_pki(directory: &Path) -> Result<()> {
-    fs::create_dir_all(directory)?;
-    let ca_key = certificate_key()?;
-    let public = PKey::public_key_from_der(&ca_key.public_key_to_der()?)?;
-    let ca = certificate(&public, None, &ca_key, "Himmelblau CI CA", true, false)?;
-    let server_key = certificate_key()?;
-    let public = PKey::public_key_from_der(&server_key.public_key_to_der()?)?;
-    let server = certificate(&public, Some(&ca), &ca_key, HOSTS[0], false, true)?;
-    fs::write(directory.join("ca.pem"), ca.to_pem()?)?;
-    fs::write(directory.join("server.pem"), server.to_pem()?)?;
-    for (name, key) in [("ca.key", ca_key), ("server.key", server_key)] {
-        use std::io::Write;
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(directory.join(name))?;
-        file.write_all(&key.private_key_to_pem_pkcs8()?)?;
+/// Configuration for the implemented single-tenant, single-principal subset.
+/// TODO: directory-backed identity lookup and multiple tenants/principals.
+#[derive(Clone)]
+pub struct ServerConfig {
+    pub domain: String,
+    pub user: String,
+    pub tenant: String,
+    pub oid: String,
+    pub group: String,
+    pub device: String,
+    pub tap: String,
+    pub display_name: String,
+    pub group_name: String,
+    /// Authority, registration, Graph and federation discovery hostnames.
+    pub hosts: Vec<String>,
+}
+impl ServerConfig {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            self.hosts.len() == 4 && self.hosts.iter().all(|h| !h.is_empty()),
+            "four service hosts required"
+        );
+        ensure!(
+            !self.domain.is_empty() && !self.user.is_empty() && !self.tap.is_empty(),
+            "identity and TAP required"
+        );
+        Ok(())
     }
-    fs::write(
-        directory.join("fixture.json"),
-        serde_json::to_vec_pretty(&json!({
-        "domain":DOMAIN, "user":USER, "tenant":TENANT, "oid":OID,
-        "group":GROUP, "device":DEVICE, "tap":TAP, "hosts":HOSTS}))?,
-    )?;
-    Ok(())
 }
 
 struct LoginSession {
     flow: String,
     context: String,
+    canary: String,
     selection: Selection,
 }
 #[derive(Clone, Default)]
@@ -189,7 +176,7 @@ impl Selection {
     }
 }
 
-/// A request independent of HTTP transport, for protocol tests.
+/// An Entra protocol request independent of its HTTP transport.
 pub struct Request {
     pub method: String,
     pub target: String,
@@ -202,7 +189,7 @@ pub struct Reply {
     pub body: Vec<u8>,
 }
 impl Reply {
-    fn json(value: Value) -> Result<Self> {
+    pub(crate) fn json(value: Value) -> Result<Self> {
         Ok(Self {
             status: 200,
             headers: vec![("Content-Type".into(), "application/json".into())],
@@ -230,37 +217,41 @@ impl Reply {
             .into_bytes(),
         }
     }
-    fn rejected(code: u32) -> Result<Self> {
+    pub(crate) fn rejected(code: u32) -> Result<Self> {
         let mut result = Self::json(
-            json!({"error":"invalid_grant", "error_description":"CI rejection", "error_codes":[code]}),
+            json!({"error":"invalid_grant", "error_description":"Request rejected", "error_codes":[code]}),
         )?;
         result.status = 400;
         Ok(result)
     }
 }
 
-/// Synthetic in-memory state. Private keys remain in the server; only public
-/// enrollment material crosses the same wire boundaries as real Entra flows.
-pub struct Backend {
+/// Entra-compatible protocol state. Storage currently lives in memory.
+/// TODO: persistent state, multiple principals and directory integration.
+pub struct EntraServer {
+    config: ServerConfig,
     directory: PathBuf,
     ca: X509,
     ca_key: PKey<Private>,
     signer: JwsRs256Signer,
     device: Option<PKey<Public>>,
     transport: Option<PKey<Public>>,
-    hello: Option<PKey<Public>>,
+    pub(crate) hello: Option<PKey<Public>>,
     sessions: HashMap<String, LoginSession>,
     codes: HashMap<String, Selection>,
     refresh: HashSet<String>,
     access: HashSet<String>,
     nonces: HashSet<String>,
     prts: HashMap<String, Vec<u8>>,
-    events: Vec<Value>,
-    failure: Option<String>,
+    pub(crate) events: Vec<Value>,
+    #[cfg(feature = "test-support")]
+    pub(crate) failure: Option<String>,
 }
-impl Backend {
-    pub fn new(directory: &Path) -> Result<Self> {
+impl EntraServer {
+    pub fn new(directory: &Path, config: ServerConfig) -> Result<Self> {
+        config.validate()?;
         Ok(Self {
+            config,
             directory: directory.into(),
             ca: X509::from_pem(&fs::read(directory.join("ca.pem"))?)?,
             ca_key: PKey::private_key_from_pem(&fs::read(directory.join("ca.key"))?)?,
@@ -275,10 +266,11 @@ impl Backend {
             nonces: HashSet::new(),
             prts: HashMap::new(),
             events: Vec::new(),
+            #[cfg(feature = "test-support")]
             failure: None,
         })
     }
-    fn event(&mut self, kind: &str) -> Result<()> {
+    pub(crate) fn event(&mut self, kind: &str) -> Result<()> {
         self.events.push(json!({"event":kind}));
         fs::write(
             self.directory.join("events.json"),
@@ -290,23 +282,25 @@ impl Backend {
         sign_jwt(value, &self.signer)
     }
     fn identity(&self, audience: &str) -> Result<Value> {
+        let login = format!("https://{}", self.config.hosts[0]);
         Ok(
-            json!({"name":"CI Tux","oid":OID,"preferred_username":USER,"tid":TENANT,
-            "iss":format!("{LOGIN}/{TENANT}/v2.0"),"sub":OID,"aud":audience,
+            json!({"name":self.config.display_name,"oid":self.config.oid,"preferred_username":self.config.user,"tid":self.config.tenant,
+            "iss":format!("{login}/{}/v2.0", self.config.tenant),"sub":self.config.oid,"aud":audience,
             "iat":now()?,"exp":now()?+3600}),
         )
     }
     fn token(&mut self, selection: &Selection) -> Result<Value> {
+        let login = format!("https://{}", self.config.hosts[0]);
         let refresh = handle()?;
         self.refresh.insert(refresh.clone());
-        let access=self.jwt(&json!({"name":"CI Tux","oid":OID,"upn":USER,"tid":TENANT,
+        let access=self.jwt(&json!({"name":self.config.display_name,"oid":self.config.oid,"upn":self.config.user,"tid":self.config.tenant,
             "amr":["ngcmfa"],"aud":selection.audience()?,"appid":selection.client,"scp":selection.scope,
-            "iss":format!("{LOGIN}/{TENANT}/v2.0"),"iat":now()?,"exp":now()?+3600}))?;
+            "iss":format!("{login}/{}/v2.0", self.config.tenant),"iat":now()?,"exp":now()?+3600}))?;
         self.access.insert(access.clone());
         Ok(
             json!({"token_type":"Bearer","expires_in":3600,"ext_expires_in":3600,
             "scope":selection.scope,"access_token":access,"refresh_token":refresh,
-            "id_token":self.jwt(&self.identity(&selection.client)?)?, "client_info":url64(&serde_json::to_vec(&json!({"uid":OID,"utid":TENANT}))?)}),
+            "id_token":self.jwt(&self.identity(&selection.client)?)?, "client_info":url64(&serde_json::to_vec(&json!({"uid":self.config.oid,"utid":self.config.tenant}))?)}),
         )
     }
     fn bearer(&self, request: &Request) -> Result<()> {
@@ -322,7 +316,7 @@ impl Backend {
         ensure!(self.nonces.remove(value), "unknown or reused nonce");
         Ok(())
     }
-    fn proof(&self, compact: &str, rsa: Option<&PKey<Public>>) -> Result<Value> {
+    pub(crate) fn proof(&self, compact: &str, rsa: Option<&PKey<Public>>) -> Result<Value> {
         let (header, payload) = inspect_jwt(compact)?;
         match (field(&header, "alg")?, rsa) {
             ("RS256", Some(key)) => verify_rsa(compact, key),
@@ -346,8 +340,8 @@ impl Backend {
         Ok(
             json!({"token_type":"Bearer","expires_in":"86400","ext_expires_in":"0",
             "expires_on":(now()?+86400).to_string(),"refresh_token":handle,"refresh_token_expires_in":86400,
-            "session_key_jwe":wrapped,"id_token":self.jwt(&self.identity("29d9ed98-a469-4536-ade2-f981bc1d605e")?)?,"device_tenant_id":TENANT,
-            "client_info":url64(&serde_json::to_vec(&json!({"uid":OID,"utid":TENANT}))?)}),
+            "session_key_jwe":wrapped,"id_token":self.jwt(&self.identity("29d9ed98-a469-4536-ade2-f981bc1d605e")?)?,"device_tenant_id":self.config.tenant,
+            "client_info":url64(&serde_json::to_vec(&json!({"uid":self.config.oid,"utid":self.config.tenant}))?)}),
         )
     }
     fn code(&mut self, selection: Selection) -> Result<String> {
@@ -358,7 +352,7 @@ impl Backend {
         Ok(url.into())
     }
     pub fn dispatch(&mut self, request: &Request) -> Result<Reply> {
-        let url = Url::parse(&format!("https://ci.invalid{}", request.target))?;
+        let url = Url::parse(&format!("https://request.invalid{}", request.target))?;
         let path = url.path();
         let query: HashMap<String, String> = url.query_pairs().into_owned().collect();
         let form: HashMap<String, String> =
@@ -373,61 +367,38 @@ impl Backend {
         } else {
             Value::Null
         };
-        match (request.method.as_str(), path) {
-            ("POST", "/__control") => {
-                let failure = data.get("failure").and_then(Value::as_str);
-                ensure!(
-                    matches!(failure, None | Some("token" | "key" | "post-provision")),
-                    "unknown failure scenario"
-                );
-                self.failure = failure.map(str::to_string);
-                return Reply::json(json!({}));
-            }
-            ("GET", "/__events") => return Reply::json(json!(self.events)),
-            ("POST", "/__cookie") => {
-                let value = self.proof(field(&data, "cookie")?, None)?;
-                if let Some(nonce) = data.get("nonce").and_then(Value::as_str) {
-                    ensure!(
-                        value.get("request_nonce").and_then(Value::as_str) == Some(nonce)
-                            && value.get("iat").is_none(),
-                        "cookie nonce mismatch"
-                    );
-                } else {
-                    let iat = value
-                        .get("iat")
-                        .and_then(Value::as_u64)
-                        .context("missing cookie time")?;
-                    ensure!(
-                        now()?.abs_diff(iat) < 120 && value.get("request_nonce").is_none(),
-                        "cookie time mismatch"
-                    );
-                }
-                self.event("cookie_verified")?;
-                return Reply::json(json!({"verified":true}));
-            }
-            _ => (),
+        #[cfg(feature = "test-support")]
+        if let Some(reply) = self.handle_test_request(request, path, &form, &data)? {
+            return Ok(reply);
         }
+        let host = parameter(&request.headers, "host")?
+            .split(':')
+            .next()
+            .unwrap_or("");
         ensure!(
-            HOSTS.contains(
-                &parameter(&request.headers, "host")?
-                    .split(':')
-                    .next()
-                    .unwrap_or("")
-            ),
+            self.config.hosts.iter().any(|value| value == host),
             "unknown host"
         );
+        let login = format!("https://{}", self.config.hosts[0]);
+        let drs = format!("https://{}", self.config.hosts[1]);
+        let graph_url = format!("https://{}", self.config.hosts[2]);
         match (request.method.as_str(), path) {
             ("GET", "/") => Reply::json(json!({})),
             ("GET", "/odc/v2.1/federationProvider") => {
-                ensure!(parameter(&query, "domain")? == DOMAIN, "unknown domain");
+                ensure!(
+                    parameter(&query, "domain")? == self.config.domain,
+                    "unknown domain"
+                );
                 self.event("discovery")?;
-                Reply::json(json!({"tenantId":TENANT,"authority_host":HOSTS[0],"graph":GRAPH}))
+                Reply::json(
+                    json!({"tenantId":self.config.tenant,"authority_host":self.config.hosts[0],"graph":graph_url}),
+                )
             }
             ("GET", p) if p.ends_with("/Discover") => {
                 self.bearer(request)?;
                 Reply::json(
-                    json!({"DeviceJoinService":{"JoinEndpoint":format!("{DRS}/EnrollmentServer/device/"),"ServiceVersion":"2.0"},
-                    "KeyProvisioningService":{"KeyProvisionEndpoint":format!("{DRS}/EnrollmentServer/key/"),"ServiceVersion":"1.0"}}),
+                    json!({"DeviceJoinService":{"JoinEndpoint":format!("{drs}/EnrollmentServer/device/"),"ServiceVersion":"2.0"},
+                    "KeyProvisioningService":{"KeyProvisionEndpoint":format!("{drs}/EnrollmentServer/key/"),"ServiceVersion":"1.0"}}),
                 )
             }
             ("GET", p) if p.to_lowercase().ends_with("/authorize") => {
@@ -443,13 +414,15 @@ impl Backend {
                 let session = handle()?;
                 let flow = handle()?;
                 let context = handle()?;
-                let config = json!({"sessionId":session,"sFT":flow,"sCtx":context,"canary":"ci-canary",
-                    "urlPost":format!("{LOGIN}/ci/tap"),"urlGetCredentialType":format!("{LOGIN}/common/GetCredentialType")});
+                let canary = handle()?;
+                let config = json!({"sessionId":session,"sFT":flow,"sCtx":context,"canary":canary,
+                    "urlPost":format!("{login}/common/login"),"urlGetCredentialType":format!("{login}/common/GetCredentialType")});
                 self.sessions.insert(
                     session,
                     LoginSession {
                         flow,
                         context,
+                        canary,
                         selection,
                     },
                 );
@@ -459,9 +432,9 @@ impl Backend {
                 ))
             }
             ("POST", p) if p.ends_with("/GetCredentialType") => Reply::json(json!({
-                "IfExistsResult":if field(&data,"username")?.eq_ignore_ascii_case(USER) {0} else {1},
+                "IfExistsResult":if field(&data,"username")?.eq_ignore_ascii_case(&self.config.user) {0} else {1},
                 "ThrottleStatus":0,"Credentials":{"PrefCredential":13,"HasPassword":false,"HasAccessPass":true}})),
-            ("POST", "/ci/tap") => {
+            ("POST", "/common/login") => {
                 let session = self
                     .sessions
                     .remove(parameter(&form, "hpgrequestid")?)
@@ -469,15 +442,15 @@ impl Backend {
                 ensure!(
                     parameter(&form, "flowToken")? == session.flow
                         && parameter(&form, "ctx")? == session.context
-                        && parameter(&form, "canary")? == "ci-canary",
+                        && parameter(&form, "canary")? == session.canary,
                     "login state mismatch"
                 );
                 ensure!(
-                    parameter(&form, "login")?.eq_ignore_ascii_case(USER)
-                        && parameter(&form, "loginfmt")?.eq_ignore_ascii_case(USER),
+                    parameter(&form, "login")?.eq_ignore_ascii_case(&self.config.user)
+                        && parameter(&form, "loginfmt")?.eq_ignore_ascii_case(&self.config.user),
                     "unknown user"
                 );
-                if parameter(&form, "accesspass")? != TAP {
+                if parameter(&form, "accesspass")? != self.config.tap {
                     self.event("tap_rejected")?;
                     let mut url = Url::parse(&session.selection.redirect)?;
                     url.query_pairs_mut()
@@ -495,50 +468,67 @@ impl Backend {
                 let public = csr.public_key()?;
                 ensure!(csr.verify(&public)?, "invalid CSR");
                 self.transport = Some(rsa_blob(field(&data, "TransportKey")?)?);
-                let cert =
-                    certificate(&public, Some(&self.ca), &self.ca_key, DEVICE, false, false)?;
+                let cert = certificate(
+                    &public,
+                    Some(&self.ca),
+                    &self.ca_key,
+                    &self.config.device,
+                    false,
+                    &[],
+                )?;
                 self.device = Some(public);
                 self.event("device_joined")?;
                 Reply::json(json!({"Certificate":{"RawBody":b64(&cert.to_der()?)}}))
             }
             ("POST", "/EnrollmentServer/key/") => {
                 self.bearer(request)?;
-                if self.failure.as_deref() == Some("key") {
-                    self.event("key_rejected")?;
-                    return Reply::rejected(90014);
-                }
                 self.hello = Some(rsa_blob(field(&data, "kngc")?)?);
                 self.event("hello_registered")?;
                 Reply::json(json!({}))
             }
             ("GET", p) if p.starts_with("/v1.0/") => {
                 self.bearer(request)?;
-                if p.contains("/memberOf") {
+                let decoded = percent_encoding::percent_decode_str(p).decode_utf8()?;
+                let parts: Vec<_> = decoded.split('/').collect();
+                let (principal, groups) = match parts.as_slice() {
+                    ["", "v1.0", "me"] => (None, false),
+                    ["", "v1.0", "me", "memberOf"] => (None, true),
+                    ["", "v1.0", "users", principal] => (Some(*principal), false),
+                    ["", "v1.0", "users", principal, "memberOf"] => (Some(*principal), true),
+                    // TODO: implement the remaining Graph routes and properties.
+                    _ => bail!("TODO: unsupported Graph route"),
+                };
+                if principal.is_some_and(|id| {
+                    id != self.config.oid && !id.eq_ignore_ascii_case(&self.config.user)
+                }) {
+                    let mut reply = Reply::json(
+                        json!({"error":{"code":"Request_ResourceNotFound","message":"User not found"}}),
+                    )?;
+                    reply.status = 404;
+                    return Ok(reply);
+                }
+                if groups {
                     self.event("groups_read")?;
                     Reply::json(
-                        json!({"value":[{"@odata.type":"#microsoft.graph.group","id":GROUP,"displayName":"ci-users","securityEnabled":true}]}),
-                    )
-                } else if p.contains("/users/") || p == "/v1.0/me" {
-                    Reply::json(
-                        json!({"id":OID,"displayName":"CI Tux","userPrincipalName":USER,"onPremisesSamAccountName":null}),
+                        json!({"value":[{"@odata.type":"#microsoft.graph.group","id":self.config.group,"displayName":self.config.group_name,"securityEnabled":true}]}),
                     )
                 } else {
-                    bail!("unsupported Graph route")
+                    Reply::json(
+                        json!({"id":self.config.oid,"displayName":self.config.display_name,"userPrincipalName":self.config.user,"onPremisesSamAccountName":null}),
+                    )
                 }
             }
-            _ => bail!("unsupported route"),
+            // TODO: implement the remaining Entra endpoints.
+            _ => bail!("TODO: unsupported Entra endpoint"),
         }
     }
     fn token_request(&mut self, form: &HashMap<String, String>) -> Result<Reply> {
+        let login = format!("https://{}", self.config.hosts[0]);
         let grant = parameter(form, "grant_type")?;
         if grant == "srv_challenge" {
             let nonce = handle()?;
             self.nonces.insert(nonce.clone());
             return Reply::json(json!({"Nonce":nonce}));
-        }
-        if self.failure.as_deref() == Some("token") {
-            self.event("token_rejected")?;
-            return Reply::rejected(50173);
         }
         match grant {
             "authorization_code" => {
@@ -572,13 +562,6 @@ impl Backend {
                 Reply::json(self.token(&selection)?)
             }
             "urn:ietf:params:oauth:grant-type:jwt-bearer" => {
-                if self.failure.as_deref() == Some("post-provision")
-                    && self.hello.is_some()
-                    && form.get("prt_protocol_version").map(String::as_str) == Some("3.0")
-                {
-                    self.event("post_provision_prt_rejected")?;
-                    return Reply::rejected(90014);
-                }
                 let v3 = form.get("prt_protocol_version").map(String::as_str) == Some("3.0");
                 let key = if v3 {
                     None
@@ -590,7 +573,7 @@ impl Backend {
                 if let Some(assertion) = payload.get("assertion").and_then(Value::as_str) {
                     let assertion = self.proof(assertion, self.hello.as_ref())?;
                     ensure!(
-                        field(&assertion, "iss")?.eq_ignore_ascii_case(USER),
+                        field(&assertion, "iss")?.eq_ignore_ascii_case(&self.config.user),
                         "Hello identity mismatch"
                     );
                     ensure!(
@@ -607,7 +590,8 @@ impl Backend {
                 let refresh = field(&payload, "refresh_token")?;
                 if form.get("prt_protocol_version").map(String::as_str) == Some("3.0") {
                     ensure!(
-                        field(&payload, "aud")? == format!("{LOGIN}/{TENANT}/oauth2/v2.0/token")
+                        field(&payload, "aud")?
+                            == format!("{login}/{}/oauth2/v2.0/token", self.config.tenant)
                             && field(&payload, "iss")? == "29d9ed98-a469-4536-ade2-f981bc1d605e"
                             && field(&payload, "grant_type")? == "refresh_token",
                         "invalid PRT v3 audience, issuer or grant"
@@ -642,13 +626,14 @@ impl Backend {
                 );
                 Reply::json(self.prt()?)
             }
-            _ => bail!("unsupported grant"),
+            // TODO: implement the remaining OAuth/Entra grant types.
+            _ => bail!("TODO: unsupported grant"),
         }
     }
 }
 
-/// Run the CI backend over HTTPS, bounded to one MiB per request.
-pub fn serve(directory: &Path, port: u16) -> Result<()> {
+/// Serve Entra-compatible HTTPS requests, bounded to one MiB per request.
+pub fn serve(directory: &Path, port: u16, config: ServerConfig) -> Result<()> {
     let server = Server::https(
         ("0.0.0.0", port),
         SslConfig {
@@ -657,7 +642,7 @@ pub fn serve(directory: &Path, port: u16) -> Result<()> {
         },
     )
     .map_err(|e| anyhow::anyhow!("TLS listener: {e}"))?;
-    let mut backend = Backend::new(directory)?;
+    let mut backend = EntraServer::new(directory, config)?;
     for mut incoming in server.incoming_requests() {
         let mut body = Vec::new();
         incoming
@@ -707,7 +692,64 @@ pub fn serve(directory: &Path, port: u16) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{HOSTS, fixture, make_pki};
     use openssl::sign::Signer;
+
+    #[test]
+    fn configured_identity_drives_the_normal_server() -> Result<()> {
+        let (directory, _) = backend();
+        let mut config = fixture();
+        config.user = "alice@another.example".into();
+        config.domain = "another.example".into();
+        let mut server = EntraServer::new(directory.path(), config)?;
+        for (username, expected) in [("alice@another.example", 0), ("tux@example.test", 1)] {
+            let reply = server.dispatch(&request(
+                "POST",
+                "/common/GetCredentialType",
+                json!({"username":username}),
+            ))?;
+            let value: Value = serde_json::from_slice(&reply.body)?;
+            assert_eq!(value["IfExistsResult"], expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn graph_lookup_does_not_substitute_the_configured_user_for_an_unknown_identity() -> Result<()>
+    {
+        let (_directory, mut server) = backend();
+        let token = server.token(&Selection {
+            client: "client".into(),
+            resource: GRAPH.into(),
+            ..Default::default()
+        })?;
+        for (target, expected) in [
+            ("/v1.0/users/tux%40example.test", 200),
+            ("/v1.0/users/other%40example.test", 404),
+        ] {
+            let mut req = request("GET", target, Value::Null);
+            req.headers.insert(
+                "authorization".into(),
+                format!("Bearer {}", field(&token, "access_token")?),
+            );
+            let reply = server.dispatch(&req)?;
+            assert_eq!(reply.status, expected);
+        }
+        Ok(())
+    }
+
+    #[cfg(not(feature = "test-support"))]
+    #[test]
+    fn normal_server_does_not_expose_test_controls() {
+        let (_directory, mut server) = backend();
+        for (method, path) in [
+            ("POST", "/__control"),
+            ("GET", "/__events"),
+            ("POST", "/__cookie"),
+        ] {
+            assert!(server.dispatch(&request(method, path, json!({}))).is_err());
+        }
+    }
 
     #[test]
     fn token_audience_follows_the_requested_scope_and_rejects_mixed_resources() -> Result<()> {
@@ -736,10 +778,10 @@ mod tests {
             ]),
         }
     }
-    fn backend() -> (tempfile::TempDir, Backend) {
+    fn backend() -> (tempfile::TempDir, EntraServer) {
         let dir = tempfile::tempdir().unwrap();
         make_pki(dir.path()).unwrap();
-        let state = Backend::new(dir.path()).unwrap();
+        let state = EntraServer::new(dir.path(), fixture()).unwrap();
         (dir, state)
     }
     fn session_proof(secret: &[u8], payload: Value) -> Result<String> {
@@ -795,6 +837,7 @@ mod tests {
         assert!(backend.proof(&parts.join("."), None).is_err());
         Ok(())
     }
+    #[cfg(feature = "test-support")]
     #[test]
     fn cookie_proof_is_checked_before_nonce_or_time_is_trusted() -> Result<()> {
         let (_dir, mut backend) = backend();

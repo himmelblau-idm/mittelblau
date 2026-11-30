@@ -1060,6 +1060,7 @@ dependencies = [
  "compact_jwt",
  "crypto-glue",
  "openssl",
+ "percent-encoding",
  "serde_json",
  "tempfile",
  "tiny_http",
