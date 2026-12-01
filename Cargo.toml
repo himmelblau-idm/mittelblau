@@ -9,6 +9,7 @@ repository = "https://github.com/himmelblau-idm/mittelblau"
 
 [features]
 default = []
+# Reserved legacy flag: it no longer changes protocol behavior or exposes fixtures.
 test-support = []
 
 [dependencies]

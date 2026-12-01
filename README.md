@@ -22,8 +22,10 @@ configure their EntraServer and use `serve_with_backend` or call `dispatch` from
 
 See [implementation status](IMPLEMENTATION.md), the [source research and complete
 TODO proposal](docs/RESEARCH.md), and the original [design](DESIGN.md).
-Himmelblau's CI-only `blaud` remains the first consumer. Its optional `test-support`
-fixtures and observation endpoints are excluded from the normal build.
+The disposable [test server](tests/test-server/) is a separate consumer of the
+public library API. Fixture credentials, fault injection and control endpoints
+live under `tests/`, never in the library. The legacy `test-support` feature is
+a compatibility no-op. See the [embedding contract](docs/EMBEDDING.md).
 
 ```sh
 cargo test --locked --no-default-features

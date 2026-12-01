@@ -4,10 +4,8 @@ use himmelblau::{
     auth::{AuthOption, MFAAuthContinue, PublicClientApplication},
     error::MsalError,
 };
-use mittelblau::{
-    crypto::url64,
-    test_support::{TENANT, USER},
-};
+use mittelblau::crypto::url64;
+use mittelblau_test_server::fixtures::{TENANT, USER};
 use openssl::{hash::MessageDigest, pkey::PKey, sign::Signer};
 use serde_json::{Value, json};
 use std::{

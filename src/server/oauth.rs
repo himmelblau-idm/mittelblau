@@ -7,6 +7,10 @@ use serde::{Deserialize, Serialize};
 pub(super) struct ConfidentialClient {
     secret: Password,
     roles: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    failures: u32,
+    #[serde(default)]
+    blocked_until: u64,
 }
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct OAuthState {
@@ -25,10 +29,30 @@ struct DeviceAuthorization {
     decision: Option<bool>,
 }
 impl OAuthState {
-    pub(super) fn expire(&mut self, time: u64) {
+    pub(super) fn retain_registered_clients(&mut self, live: &mut Self) -> bool {
+        let configured = !live.clients.is_empty();
+        if configured {
+            // An explicitly supplied registry is authoritative, including omissions.
+            let mut current = std::mem::take(&mut live.clients);
+            for (id, client) in &mut current {
+                if let Some(stored) = self.clients.get(id) {
+                    client.failures = client.failures.max(stored.failures);
+                    client.blocked_until = client.blocked_until.max(stored.blocked_until);
+                }
+            }
+            self.clients = current;
+        }
+        configured
+    }
+    pub(super) fn clear_device_authorizations(&mut self) {
+        self.devices.clear();
+    }
+    pub(super) fn expire(&mut self, time: u64) -> bool {
+        let before = self.devices.len() + self.retired_keys.len();
         self.devices
             .retain(|_, d| d.expires.saturating_add(300) > time);
         self.retired_keys.retain(|(_, expiry)| *expiry > time);
+        before != self.devices.len() + self.retired_keys.len()
     }
 }
 impl EntraServer {
@@ -47,33 +71,57 @@ impl EntraServer {
             secret.len() >= 16 && roles.values().all(|r| !r.is_empty()),
             "application secret or roles invalid"
         );
+        self.mark_dirty();
         self.oauth.clients.insert(
             id.into(),
             ConfidentialClient {
                 secret: Password::new(secret)?,
                 roles,
+                failures: 0,
+                blocked_until: 0,
             },
         );
         Ok(())
     }
     pub(super) fn authenticate_confidential(
-        &self,
+        &mut self,
         form: &HashMap<String, String>,
-    ) -> Result<&ConfidentialClient> {
+    ) -> Result<()> {
+        let time = self.time()?;
+        let client = self
+            .oauth
+            .clients
+            .get_mut(parameter(form, "client_id")?)
+            .ok_or_else(|| reject(Failure::InvalidClient, "confidential client required"))?;
+        require(
+            time >= client.blocked_until,
+            Failure::InvalidClient,
+            "client temporarily blocked",
+        )?;
+        let valid = form
+            .get("client_secret")
+            .map(|secret| client.secret.verify(secret))
+            .transpose()?
+            .unwrap_or(false);
+        if valid {
+            client.failures = 0;
+        } else {
+            client.failures += 1;
+            if client.failures >= 5 {
+                client.blocked_until = time + 300;
+                client.failures = 0;
+            }
+        }
+        self.mark_dirty();
+        require(valid, Failure::InvalidClient, "invalid client credentials")
+    }
+    pub(super) fn application_token(&mut self, form: &HashMap<String, String>) -> Result<Reply> {
+        // /token authenticates confidential clients once before dispatching a grant.
         let client = self
             .oauth
             .clients
             .get(parameter(form, "client_id")?)
             .ok_or_else(|| reject(Failure::InvalidClient, "confidential client required"))?;
-        require(
-            client.secret.verify(parameter(form, "client_secret")?)?,
-            Failure::InvalidClient,
-            "invalid client credentials",
-        )?;
-        Ok(client)
-    }
-    pub(super) fn application_token(&mut self, form: &HashMap<String, String>) -> Result<Reply> {
-        let client = self.authenticate_confidential(form)?;
         let selection = Selection {
             client: parameter(form, "client_id")?.into(),
             scope: form.get("scope").cloned().unwrap_or_default(),
@@ -140,9 +188,6 @@ impl EntraServer {
     pub(super) fn password_grant(&mut self, form: &HashMap<String, String>) -> Result<Reply> {
         let id = parameter(form, "client_id")?;
         self.client(id)?;
-        if self.oauth.clients.contains_key(id) {
-            self.authenticate_confidential(form)?;
-        }
         require(
             !self.authentication.policy.password_change_required
                 && !self.authentication.policy.require_mfa
@@ -236,8 +281,7 @@ impl EntraServer {
             .get(bearer)
             .ok_or_else(|| reject(Failure::Unauthorized, "issued user token required"))?;
         require(
-            !self.authentication.policy.require_mfa
-                || grant.selection.amr.iter().any(|a| a == "mfa"),
+            !self.authentication.policy.require_mfa || has_mfa(&grant.selection.amr),
             Failure::Forbidden,
             "MFA required",
         )?;
@@ -252,14 +296,12 @@ impl EntraServer {
             .ok_or_else(|| reject(Failure::InvalidGrant, "invalid or expired user code"))?;
         device.selection.amr = amr;
         device.decision = Some(approve);
+        self.mark_dirty();
         Ok(())
     }
     pub(super) fn device_token(&mut self, form: &HashMap<String, String>) -> Result<Reply> {
         let id = parameter(form, "client_id")?;
         self.client(id)?;
-        if self.oauth.clients.contains_key(id) {
-            self.authenticate_confidential(form)?;
-        }
         // The v1 Entra device flow predates RFC 8628 and calls this field `code`.
         // Both names retain the same client binding, polling and expiry checks.
         require(
@@ -356,7 +398,8 @@ impl EntraServer {
                 json!({"tenant_discovery_endpoint":format!("https://{}/{}/v2.0/.well-known/openid-configuration",self.config.hosts[0],self.config.tenant),"metadata":[{"preferred_network":self.config.hosts[0],"preferred_cache":self.config.hosts[0],"aliases":[self.config.hosts[0]]}]}),
             )?,
             ("GET", p)
-                if p.to_ascii_lowercase().contains("/userrealm/") || p.ends_with("/UserRealm") =>
+                if p.to_ascii_lowercase().contains("/userrealm/")
+                    || p.to_ascii_lowercase().ends_with("/userrealm") =>
             {
                 Reply::json(
                     json!({"NameSpaceType":"Managed","account_type":"Managed","DomainName":self.config.domain,"cloud_instance_name":self.config.hosts[0],"federation_protocol":"None"}),

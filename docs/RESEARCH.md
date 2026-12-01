@@ -28,7 +28,8 @@ patches are maintained separately and described in the CI contract.
 ## Decisions implemented
 
 * Keep one Entra implementation and expose ordinary library APIs. New protocol
-  modules are not behind test-support flags.
+  modules are not behind test-support flags. Disposable credentials and controls
+  belong to a separate test-server crate consuming only public APIs.
 * Implement PhoneAppOTP with RFC 6238 TOTP, skew tolerance and durable replay
   counters. Implement SMS/ConsolidatedTelephony, email codes and voice polling
   only when a delivery provider is attached. Do not advertise Microsoft push or
@@ -37,8 +38,8 @@ patches are maintained separately and described in the CI contract.
 * Treat every authentication stage as stateful: validate context, flow token,
   canary, session, selected method, expiration and finite attempts. Rotate
   challenge state on BeginAuth and successful EndAuth. ProcessAuth only consumes
-  a completed proof. A delivery that reports an uncertain failure cannot be
-  repeated through the same BeginAuth session.
+  a completed proof. Failed delivery/limit checks preserve the existing page for
+  retry; state and delivery counters commit only after a successful send.
 * Support trusted enrollment of real RSA/P-256 WebAuthn public keys and verify
   assertions, including RP/origin, challenge bytes, signature, user presence,
   required verification, backup flags and counter. Passwordless FIDO without UV

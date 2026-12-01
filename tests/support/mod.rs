@@ -1,21 +1,93 @@
-//! Optional fixtures and observation/fault-injection helpers for downstream tests.
-//! Entra protocol implementation lives in `server` and is enabled by default.
-#[cfg(feature = "test-support")]
-use crate::server::{EntraServer, Proof, Reply, Request, field};
-use crate::{
-    crypto::*,
-    server::{self, ClientConfig, ServerConfig, certificate},
-};
+//! Disposable test identities and PKI. Never compiled into the shared library.
 use anyhow::Result;
-#[cfg(feature = "test-support")]
-use anyhow::ensure;
-use openssl::pkey::PKey;
-#[cfg(feature = "test-support")]
-use serde_json::Value;
+use mittelblau::{
+    crypto::*,
+    server::{ClientConfig, ServerConfig},
+};
+use openssl::{
+    asn1::Asn1Time,
+    bn::{BigNum, MsbOption},
+    hash::MessageDigest,
+    pkey::{PKey, Private, Public},
+    x509::{
+        X509, X509NameBuilder,
+        extension::{
+            AuthorityKeyIdentifier, BasicConstraints, KeyUsage, SubjectAlternativeName,
+            SubjectKeyIdentifier,
+        },
+    },
+};
 use serde_json::json;
-#[cfg(feature = "test-support")]
-use std::collections::HashMap;
 use std::{fs, os::unix::fs::OpenOptionsExt, path::Path};
+fn now() -> Result<u64> {
+    Ok(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs())
+}
+fn certificate(
+    key: &PKey<Public>,
+    ca: Option<&X509>,
+    signer: &PKey<Private>,
+    cn: &str,
+    root: bool,
+    hosts: &[String],
+) -> Result<X509> {
+    let mut name = X509NameBuilder::new()?;
+    name.append_entry_by_text("CN", cn)?;
+    let name = name.build();
+    let mut builder = X509::builder()?;
+    builder.set_version(2)?;
+    let mut serial = BigNum::new()?;
+    serial.rand(128, MsbOption::MAYBE_ZERO, false)?;
+    let serial = serial.to_asn1_integer()?;
+    builder.set_serial_number(&serial)?;
+    builder.set_subject_name(&name)?;
+    builder.set_issuer_name(ca.map_or(name.as_ref(), |ca| ca.subject_name()))?;
+    builder.set_pubkey(key)?;
+    let before = Asn1Time::from_unix(now()? as i64 - 300)?;
+    builder.set_not_before(&before)?;
+    let after = Asn1Time::days_from_now(2)?;
+    builder.set_not_after(&after)?;
+    if root {
+        builder.append_extension(BasicConstraints::new().critical().ca().build()?)?;
+        builder.append_extension(
+            KeyUsage::new()
+                .critical()
+                .key_cert_sign()
+                .crl_sign()
+                .build()?,
+        )?;
+    } else {
+        builder.append_extension(BasicConstraints::new().critical().build()?)?;
+        builder.append_extension(
+            KeyUsage::new()
+                .critical()
+                .digital_signature()
+                .key_encipherment()
+                .build()?,
+        )?;
+    }
+    if !hosts.is_empty() {
+        let mut san = SubjectAlternativeName::new();
+        for host in hosts {
+            san.dns(host);
+        }
+        let extension = san.build(&builder.x509v3_context(ca.map(|v| v.as_ref()), None))?;
+        builder.append_extension(extension)?;
+    }
+    let ski =
+        SubjectKeyIdentifier::new().build(&builder.x509v3_context(ca.map(|v| v.as_ref()), None))?;
+    builder.append_extension(ski)?;
+    if ca.is_some() {
+        let aki = AuthorityKeyIdentifier::new()
+            .keyid(true)
+            .build(&builder.x509v3_context(ca.map(|v| v.as_ref()), None))?;
+        builder.append_extension(aki)?;
+    }
+    builder.sign(signer, MessageDigest::sha256())?;
+    Ok(builder.build())
+}
+
 pub const DOMAIN: &str = "example.test";
 pub const USER: &str = "tux@example.test";
 pub const TENANT: &str = "6973bb37-65f8-440e-b39e-dd57da64f6cf";
@@ -117,78 +189,4 @@ pub fn make_pki(directory: &Path) -> Result<()> {
         "group":GROUP, "device":DEVICE, "tap":TAP, "hosts":HOSTS}))?,
     )?;
     Ok(())
-}
-
-pub fn serve_fixture(directory: &Path, port: u16) -> Result<()> {
-    server::serve(directory, port, fixture())
-}
-
-#[cfg(feature = "test-support")]
-impl EntraServer {
-    pub(crate) fn handle_test_request(
-        &mut self,
-        request: &Request,
-        path: &str,
-        form: &HashMap<String, String>,
-        data: &Value,
-    ) -> Result<Option<Reply>> {
-        match (request.method.as_str(), path) {
-            ("POST", "/__control") => {
-                let failure = data.get("failure").and_then(Value::as_str);
-                ensure!(
-                    matches!(failure, None | Some("token" | "key" | "post-provision")),
-                    "unknown failure scenario"
-                );
-                self.failure = failure.map(str::to_string);
-                return Ok(Some(Reply::json(json!({}))?));
-            }
-            ("GET", "/__events") => return Ok(Some(Reply::json(json!(self.events))?)),
-            ("POST", "/__cookie") => {
-                let value = self.proof(field(data, "cookie")?, Proof::Session)?;
-                if let Some(nonce) = data.get("nonce").and_then(Value::as_str) {
-                    ensure!(
-                        value.get("request_nonce").and_then(Value::as_str) == Some(nonce)
-                            && value.get("iat").is_none(),
-                        "cookie nonce mismatch"
-                    );
-                } else {
-                    let iat = value
-                        .get("iat")
-                        .and_then(Value::as_u64)
-                        .ok_or_else(|| anyhow::anyhow!("missing cookie time"))?;
-                    ensure!(
-                        self.time()?.abs_diff(iat) < 120 && value.get("request_nonce").is_none(),
-                        "cookie time mismatch"
-                    );
-                }
-                self.event("cookie_verified")?;
-                return Ok(Some(Reply::json(json!({"verified":true}))?));
-            }
-            _ => (),
-        }
-        if request.method == "POST"
-            && path == "/EnrollmentServer/key/"
-            && self.failure.as_deref() == Some("key")
-        {
-            self.event("key_rejected")?;
-            return Ok(Some(Reply::rejected(90014)?));
-        }
-        if request.method == "POST"
-            && path.to_lowercase().ends_with("/token")
-            && form.get("grant_type").map(String::as_str) != Some("srv_challenge")
-        {
-            if self.failure.as_deref() == Some("token") {
-                self.event("token_rejected")?;
-                return Ok(Some(Reply::rejected(50173)?));
-            }
-            if self.failure.as_deref() == Some("post-provision")
-                && self.hello.is_some()
-                && form.get("prt_protocol_version").map(String::as_str) == Some("3.0")
-            {
-                self.event("post_provision_prt_rejected")?;
-                return Ok(Some(Reply::rejected(90014)?));
-            }
-        }
-        Ok(None)
-    }
 }

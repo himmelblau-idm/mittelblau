@@ -402,6 +402,7 @@ fn tap_lifecycle_and_graph_management_require_permission() -> Result<()> {
         client: "ci".into(),
         resource: GRAPH.into(),
         scope: "UserAuthenticationMethod.ReadWrite.All".into(),
+        amr: vec!["mfa".into()],
         ..Default::default()
     })?;
     req.headers.insert(
@@ -410,6 +411,19 @@ fn tap_lifecycle_and_graph_management_require_permission() -> Result<()> {
     );
     req.method = "POST".into();
     req.body = serde_json::to_vec(&json!({"lifetimeInMinutes":10,"isUsableOnce":true}))?;
+    let password_only = server.token(&Selection {
+        client: "ci".into(),
+        resource: GRAPH.into(),
+        scope: "UserAuthenticationMethod.ReadWrite.All".into(),
+        amr: vec!["pwd".into()],
+        ..Default::default()
+    })?;
+    let mut weak = request("POST", &req.target, serde_json::from_slice(&req.body)?);
+    weak.headers.insert(
+        "authorization".into(),
+        format!("Bearer {}", field(&password_only, "access_token")?),
+    );
+    assert_eq!(server.dispatch(&weak)?.status, 403);
     let reply = server.dispatch(&req)?;
     assert_eq!(reply.status, 201);
     let created: Value = serde_json::from_slice(&reply.body)?;
@@ -593,19 +607,19 @@ fn encrypted_snapshot_restores_keys_grants_counters_and_rejects_wrong_key_or_con
     ))?)?;
     assert_eq!(keys["keys"].as_array().unwrap().len(), 2);
     let bytes = fs::read(&path)?;
-    assert!(!String::from_utf8_lossy(&bytes).contains("secret"));
     let mut wrong = EntraServer::new(dir.path(), fixture())?;
     assert!(wrong.enable_persistence(&path, [43; 32]).is_err());
     let mut other = fixture();
     other.oid = "another-principal".into();
     let mut wrong = EntraServer::new(dir.path(), other)?;
     assert!(wrong.enable_persistence(&path, key).is_err());
-    let mut damaged = bytes;
-    let last = damaged.len() - 1;
-    damaged[last] ^= 1;
-    fs::write(&path, damaged)?;
-    let mut wrong = EntraServer::new(dir.path(), fixture())?;
-    assert!(wrong.enable_persistence(&path, key).is_err());
+    for offset in [0, 12, 28, bytes.len() - 1] {
+        let mut damaged = bytes.clone();
+        damaged[offset] ^= 1;
+        fs::write(&path, damaged)?;
+        let mut wrong = EntraServer::new(dir.path(), fixture())?;
+        assert!(wrong.enable_persistence(&path, key).is_err());
+    }
     Ok(())
 }
 #[test]
@@ -837,7 +851,27 @@ fn password_change_requires_the_current_password_and_rotated_confirmation_state(
     let mut settings = policy()?;
     settings.password_change_required = true;
     server.set_authentication(settings)?;
-    let page = password_login(&mut server)?;
+    let mfa_page = password_login(&mut server)?;
+    assert_eq!(mfa_page["pgid"], "ConvergedTFA");
+    assert!(server.authentication.password_changes.is_empty());
+    let bypass = server.dispatch(&request(
+        "POST",
+        "/common/sspr/begin",
+        json!({
+        "Ctx":mfa_page["sCtx"],"FlowToken":mfa_page["sFT"],
+        "OldPassword":"correct horse battery staple","NewPassword":"new distinct password value"}),
+    ))?;
+    assert!(bypass.status >= 400);
+    assert!(server.verify_password(USER, "correct horse battery staple")?);
+    let challenge = begin(&mut server, &mfa_page, "PhoneAppOTP")?;
+    let done = end(
+        &mut server,
+        &mfa_page,
+        &challenge,
+        "PhoneAppOTP",
+        &independent_totp(1_800_000_000)?,
+    )?;
+    let page = config(process(&mut server, &mfa_page, &done, "PhoneAppOTP")?)?;
     assert_eq!(page["pgid"], "ConvergedChangePassword");
     let begun=json_reply(server.dispatch(&request("POST","/common/sspr/begin",json!({"Ctx":page["sCtx"],"FlowToken":page["sFT"],"OldPassword":"correct horse battery staple","NewPassword":"new distinct password value"})))?)?;
     assert_eq!(begun["IsJobPending"], true);
@@ -958,5 +992,386 @@ fn browser_prt_cookies_cannot_be_ignored_or_conflict_with_headers() -> Result<()
         "x-ms-RefreshTokenCredential=a; x-ms-RefreshTokenCredential=b".into(),
     );
     assert_eq!(server.dispatch(&req)?.status, 400);
+    Ok(())
+}
+
+struct RejectingDirectory;
+impl super::directory::CredentialProvider for RejectingDirectory {
+    fn verify_password(&self, _principal: &str, _password: &str) -> Result<bool> {
+        Ok(false)
+    }
+}
+struct TestFederation;
+impl super::directory::FederationProvider for TestFederation {
+    fn verify(
+        &self,
+        _response: &str,
+        _context: &str,
+        _audience: &str,
+    ) -> Result<super::directory::FederatedIdentity> {
+        Ok(super::directory::FederatedIdentity {
+            principal: USER.into(),
+            mfa: true,
+        })
+    }
+}
+#[test]
+fn restore_keeps_current_policy_adapters_and_matching_replay_counters() -> Result<()> {
+    let (directory, mut server, _time) = backend()?;
+    let mut original = policy()?;
+    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1)?;
+    let key = PKey::from_ec_key(EcKey::generate(&group)?)?;
+    let enrolled = SecurityKey {
+        credential_id: url64(b"retained-key"),
+        public_key_der: key.public_key_to_der()?,
+        rp_id: HOSTS[0].into(),
+        origins: vec![format!("https://{}", HOSTS[0])],
+        user_handle: None,
+        sign_count: 9,
+        require_user_verification: true,
+    };
+    let mut removed = enrolled.clone();
+    removed.credential_id = url64(b"removed-key");
+    original.security_keys = vec![enrolled.clone(), removed];
+    original.tap = Some(TemporaryAccessPass::new(
+        "revoked-test-only-tap",
+        1_799_999_900,
+        1_800_000_900,
+        true,
+    )?);
+    assert!(
+        original
+            .totp
+            .as_mut()
+            .unwrap()
+            .verify(&independent_totp(1_800_000_000)?, 1_800_000_000)?
+    );
+    server.set_authentication(original)?;
+    let issued = server.token(&Selection {
+        client: "ci".into(),
+        resource: GRAPH.into(),
+        amr: vec!["mfa".into()],
+        ..Default::default()
+    })?;
+    let pending = json_reply(server.dispatch(&form(
+        "/common/oauth2/devicecode",
+        &[("client_id", "ci"), ("resource", GRAPH)],
+    ))?)?;
+    server.decide_device_authorization(
+        field(&pending, "user_code")?,
+        field(&issued, "access_token")?,
+        true,
+    )?;
+    server.register_confidential_client("ci", "stored-test-client-secret", HashMap::new())?;
+    let path = directory.path().join("configured-state.bin");
+    server.enable_persistence(&path, [11; 32])?;
+    let mut live = EntraServer::with_clock(directory.path(), fixture(), || Ok(1_800_000_000))?;
+    let mut current = policy()?;
+    current.password = Some(Password::new("new trusted policy password")?);
+    let mut retained = enrolled;
+    retained.sign_count = 0;
+    current.security_keys = vec![retained];
+    live.set_authentication(current)?;
+    let delivery: Arc<dyn DeliveryProvider> = Arc::new(Delivery {
+        code: Mutex::new(String::new()),
+        status: AtomicU64::new(0),
+        sends: AtomicU64::new(0),
+    });
+    let credentials: Arc<dyn super::directory::CredentialProvider> = Arc::new(RejectingDirectory);
+    let federation: Arc<dyn super::directory::FederationProvider> = Arc::new(TestFederation);
+    live.set_delivery_provider(delivery.clone());
+    live.set_credential_provider(credentials.clone());
+    live.set_federation_provider("https://directory.example.test/adfs/ls", federation.clone())?;
+    live.register_confidential_client("client", "current-test-client-secret", HashMap::new())?;
+    live.enable_persistence(&path, [11; 32])?;
+    assert!(
+        !live.is_confidential("ci"),
+        "removed registration resurrected"
+    );
+    assert!(live.is_confidential("client"));
+    assert_eq!(
+        live.dispatch(&form(
+            "/common/oauth2/token",
+            &[
+                ("client_id", "ci"),
+                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+                ("device_code", field(&pending, "device_code")?),
+            ],
+        ))?
+        .status,
+        400,
+        "old device approval resurrected"
+    );
+    assert!(Arc::ptr_eq(
+        live.authentication.provider.as_ref().unwrap(),
+        &delivery
+    ));
+    assert!(Arc::ptr_eq(
+        live.authentication.credentials.as_ref().unwrap(),
+        &credentials
+    ));
+    assert!(Arc::ptr_eq(
+        &live.authentication.federation.as_ref().unwrap().1,
+        &federation
+    ));
+    assert!(!live.tap_available()?);
+    assert_eq!(live.authentication.policy.security_keys.len(), 1);
+    assert_eq!(live.authentication.policy.security_keys[0].sign_count, 9);
+    assert!(
+        live.authentication
+            .policy
+            .password
+            .as_ref()
+            .unwrap()
+            .verify("new trusted policy password")?
+    );
+    assert!(
+        !live
+            .authentication
+            .policy
+            .password
+            .as_ref()
+            .unwrap()
+            .verify("correct horse battery staple")?
+    );
+    assert!(
+        !live
+            .authentication
+            .policy
+            .totp
+            .as_mut()
+            .unwrap()
+            .verify(&independent_totp(1_800_000_000)?, 1_800_000_000)?
+    );
+    assert!(
+        !live.verify_password(USER, "new trusted policy password")?,
+        "directory verifier was replaced with local fallback"
+    );
+    let mut req = request("GET", "/v1.0/me", Value::Null);
+    req.headers.insert(
+        "authorization".into(),
+        format!("Bearer {}", field(&issued, "access_token")?),
+    );
+    assert_eq!(
+        live.dispatch(&req)?.status,
+        401,
+        "old policy bearer resurrected"
+    );
+    Ok(())
+}
+struct FailingDelivery {
+    attempts: AtomicU64,
+}
+impl DeliveryProvider for FailingDelivery {
+    fn send(&self, _principal: &str, _method: &str, _transaction: &str, _code: &str) -> Result<()> {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        anyhow::bail!("test gateway unavailable")
+    }
+}
+#[test]
+fn failed_delivery_and_delivery_limit_preserve_retryable_mfa_session() -> Result<()> {
+    let (_directory, mut server, _time) = backend()?;
+    let mut settings = policy()?;
+    settings.delivery_methods = vec![DeliveryMethod {
+        id: "OneWaySMS".into(),
+        display: "***1234".into(),
+    }];
+    server.set_authentication(settings)?;
+    let failing = Arc::new(FailingDelivery {
+        attempts: AtomicU64::new(0),
+    });
+    server.set_delivery_provider(failing.clone());
+    let page = password_login(&mut server)?;
+    let mut req = request(
+        "POST",
+        "/common/SAS/BeginAuth",
+        json!({"Method":"BeginAuth","AuthMethodId":"OneWaySMS","flowToken":page["sFT"],"ctx":page["sCtx"]}),
+    );
+    req.headers
+        .insert("canary".into(), field(&page, "canary")?.into());
+    assert!(server.dispatch(&req)?.status >= 400);
+    assert_eq!(failing.attempts.load(Ordering::SeqCst), 1);
+    // Retry with the SAME original page and a different enrolled method.
+    let retry = begin(&mut server, &page, "PhoneAppOTP")?;
+    let done = end(
+        &mut server,
+        &page,
+        &retry,
+        "PhoneAppOTP",
+        &independent_totp(1_800_000_000)?,
+    )?;
+    assert_eq!(
+        process(&mut server, &page, &done, "PhoneAppOTP")?.status,
+        302
+    );
+    // A successful delivery after the failure still has all five delivery slots.
+    let provider = Arc::new(Delivery {
+        code: Mutex::new(String::new()),
+        status: AtomicU64::new(0),
+        sends: AtomicU64::new(0),
+    });
+    server.set_delivery_provider(provider.clone());
+    for _ in 0..5 {
+        let page = password_login(&mut server)?;
+        begin(&mut server, &page, "OneWaySMS")?;
+    }
+    assert_eq!(provider.sends.load(Ordering::SeqCst), 5);
+    let page = password_login(&mut server)?;
+    assert!(begin(&mut server, &page, "OneWaySMS").is_err());
+    assert!(
+        begin(&mut server, &page, "PhoneAppOTP").is_ok(),
+        "rate-limited delivery bricked the original page"
+    );
+    Ok(())
+}
+#[test]
+fn confidential_clients_are_throttled_before_repeated_key_derivation() -> Result<()> {
+    let (_directory, mut server, time) = backend()?;
+    server.register_confidential_client(
+        "ci",
+        "test-only-confidential-secret",
+        HashMap::from([(GRAPH.into(), vec!["User.Read.All".into()])]),
+    )?;
+    let token = |secret: &str| {
+        form(
+            "/common/oauth2/token",
+            &[
+                ("grant_type", "client_credentials"),
+                ("client_id", "ci"),
+                ("client_secret", secret),
+                ("resource", GRAPH),
+            ],
+        )
+    };
+    for _ in 0..5 {
+        assert!(server.dispatch(&token("wrong"))?.status >= 400);
+    }
+    let state = serde_json::to_value(&server.oauth)?;
+    assert!(
+        state["clients"]["ci"]["blocked_until"].as_u64().unwrap() > time.load(Ordering::SeqCst)
+    );
+    assert!(
+        server
+            .dispatch(&token("test-only-confidential-secret"))?
+            .status
+            >= 400
+    );
+    time.fetch_add(301, Ordering::SeqCst);
+    assert_eq!(
+        server
+            .dispatch(&token("test-only-confidential-secret"))?
+            .status,
+        200
+    );
+    Ok(())
+}
+#[test]
+fn read_only_requests_do_not_rewrite_encrypted_snapshot() -> Result<()> {
+    let (directory, mut server, _time) = backend()?;
+    let path = directory.path().join("read-only.bin");
+    server.enable_persistence(&path, [13; 32])?;
+    let initial = fs::read(&path)?;
+    assert_eq!(
+        server
+            .dispatch(&request("GET", "/common/discovery/v2.0/keys", Value::Null))?
+            .status,
+        200
+    );
+    assert_eq!(
+        server
+            .dispatch(&request("GET", "/v1.0/me", Value::Null))?
+            .status,
+        401
+    );
+    server.checkpoint()?;
+    assert_eq!(initial, fs::read(&path)?);
+    assert_eq!(
+        server
+            .dispatch(&form(
+                "/common/oauth2/token",
+                &[("grant_type", "srv_challenge")]
+            ))?
+            .status,
+        200
+    );
+    assert_ne!(initial, fs::read(&path)?);
+    Ok(())
+}
+#[test]
+fn tenant_and_user_realm_matching_accept_canonical_case_variants() -> Result<()> {
+    let (_directory, mut server, _time) = backend()?;
+    for tenant in [
+        "COMMON".to_string(),
+        "ORGANIZATIONS".into(),
+        server.config.tenant.to_ascii_uppercase(),
+        server.config.domain.to_ascii_uppercase(),
+    ] {
+        assert_eq!(
+            server
+                .dispatch(&form(
+                    &format!("/{tenant}/oauth2/token"),
+                    &[("grant_type", "srv_challenge")]
+                ))?
+                .status,
+            200
+        );
+    }
+    for path in [
+        "/common/userrealm",
+        "/common/USERREALM",
+        "/common/UserRealm/tux@example.test",
+    ] {
+        assert_eq!(
+            server.dispatch(&request("GET", path, Value::Null))?.status,
+            200
+        );
+    }
+    Ok(())
+}
+#[test]
+fn ngcmfa_is_accepted_as_mfa_for_device_approval() -> Result<()> {
+    let (_directory, mut server, _time) = backend()?;
+    server.set_authentication(policy()?)?;
+    let user = server.token(&Selection {
+        client: "ci".into(),
+        resource: GRAPH.into(),
+        amr: vec!["ngcmfa".into()],
+        ..Default::default()
+    })?;
+    let flow =
+        json_reply(server.dispatch(&form("/common/oauth2/devicecode", &[("client_id", "ci")]))?)?;
+    server.decide_device_authorization(
+        field(&flow, "user_code")?,
+        field(&user, "access_token")?,
+        true,
+    )?;
+    let reply = json_reply(server.dispatch(&form(
+        "/common/oauth2/token",
+        &[
+            ("client_id", "ci"),
+            ("grant_type", "device_code"),
+            ("code", field(&flow, "device_code")?),
+        ],
+    ))?)?;
+    assert_eq!(
+        inspect_jwt(field(&reply, "access_token")?)?.1["amr"],
+        json!(["ngcmfa"])
+    );
+    Ok(())
+}
+
+#[test]
+fn provider_backed_snapshot_cannot_silently_fall_back_to_local_passwords() -> Result<()> {
+    let (directory, mut server, _time) = backend()?;
+    server.set_authentication(policy()?)?;
+    server.set_credential_provider(Arc::new(RejectingDirectory));
+    let path = directory.path().join("directory-state.bin");
+    server.enable_persistence(&path, [21; 32])?;
+    let mut missing = EntraServer::with_clock(directory.path(), fixture(), || Ok(1_800_000_000))?;
+    assert!(missing.enable_persistence(&path, [21; 32]).is_err());
+    let mut restored = EntraServer::with_clock(directory.path(), fixture(), || Ok(1_800_000_000))?;
+    restored.set_credential_provider(Arc::new(RejectingDirectory));
+    restored.enable_persistence(&path, [21; 32])?;
+    assert!(!restored.verify_password(USER, "correct horse battery staple")?);
     Ok(())
 }

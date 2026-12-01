@@ -15,6 +15,7 @@ struct Snapshot {
     binding: String,
     signer: Vec<u8>,
     authentication: AuthenticationState,
+    adapters: AdapterRequirements,
     oauth: oauth::OAuthState,
     device: Option<Vec<u8>>,
     transport: Option<Vec<u8>>,
@@ -25,6 +26,12 @@ struct Snapshot {
     access: HashMap<String, Grant>,
     nonces: HashMap<String, u64>,
     prts: HashMap<String, Prt>,
+}
+#[derive(Serialize, Deserialize)]
+struct AdapterRequirements {
+    delivery: bool,
+    credentials: bool,
+    federation: bool,
 }
 fn public_key(value: Option<Vec<u8>>) -> Result<Option<PKey<Public>>> {
     value
@@ -39,9 +46,13 @@ impl EntraServer {
         Ok(url64(&openssl::sha::sha256(&bytes)))
     }
     /// Enable durable state. Restore is fail-closed on corruption, wrong key,
-    /// identity changes or policy changes. Use a private, local directory and
-    /// one writer; database-backed multi-process deployments need a transactional
-    /// store instead. Reattach runtime delivery providers after restoring.
+    /// identity/configuration changes. Explicit caller policy and attached
+    /// runtime providers always win over a snapshot. Provider-dependent snapshots
+    /// require those adapters to be attached BEFORE restore, preventing fallback
+    /// to local credentials when a directory/federation adapter is missing. Matching credential replay
+    /// counters are retained, while previously authorized grants are revoked
+    /// when current configuration is supplied. Without explicit configuration,
+    /// stored local policy is restored. Use a private directory and one writer.
     pub fn enable_persistence(&mut self, path: &Path, key: [u8; 32]) -> Result<()> {
         ensure!(self.persistence.is_none(), "persistence already enabled");
         if path.try_exists()? {
@@ -51,19 +62,46 @@ impl EntraServer {
                 Cipher::aes_256_gcm(),
                 &key,
                 Some(&data[..12]),
-                b"mittelblau-state-v1",
+                b"mittelblau-state-v2",
                 &data[28..],
                 &data[12..28],
             )?;
-            let snapshot: Snapshot = serde_json::from_slice(&clear)?;
+            let mut snapshot: Snapshot = serde_json::from_slice(&clear)?;
             ensure!(
-                snapshot.version == 1 && snapshot.binding == self.storage_binding()?,
+                snapshot.version == 2 && snapshot.binding == self.storage_binding()?,
                 "snapshot configuration mismatch"
+            );
+            ensure!(
+                !snapshot.adapters.delivery || self.authentication.provider.is_some(),
+                "snapshot requires delivery provider before restore"
+            );
+            ensure!(
+                !snapshot.adapters.credentials || self.authentication.credentials.is_some(),
+                "snapshot requires credential provider before restore"
+            );
+            ensure!(
+                !snapshot.adapters.federation || self.authentication.federation.is_some(),
+                "snapshot requires federation provider before restore"
             );
             let signer = JwsRs256Signer::from_rs256_der(&snapshot.signer)?;
             let device = public_key(snapshot.device)?;
             let transport = public_key(snapshot.transport)?;
             let hello = public_key(snapshot.hello)?;
+            let configured_clients = snapshot.oauth.retain_registered_clients(&mut self.oauth);
+            let configured = snapshot
+                .authentication
+                .retain_runtime_configuration(std::mem::take(&mut self.authentication));
+            if configured || configured_clients {
+                // Current caller policy/providers are authoritative. Do not
+                // resurrect authorizations made under the prior configuration.
+                snapshot.oauth.clear_device_authorizations();
+                snapshot.sessions.clear();
+                snapshot.codes.clear();
+                snapshot.refresh.clear();
+                snapshot.access.clear();
+                snapshot.prts.clear();
+                snapshot.nonces.clear();
+            }
             self.signer = signer;
             self.device = device;
             self.transport = transport;
@@ -78,6 +116,7 @@ impl EntraServer {
             self.prts = snapshot.prts;
             self.expire()?;
         }
+        self.mark_dirty();
         self.persistence = Some(Persistence {
             path: path.into(),
             key,
@@ -90,20 +129,25 @@ impl EntraServer {
         let Some(storage) = &self.persistence else {
             return Ok(());
         };
+        if !self.dirty.get() {
+            return Ok(());
+        }
         // Serialize references rather than cloning credential and grant secrets.
-        let clear = serde_json::to_vec(&json!({"version":1,"binding":self.storage_binding()?,
+        let clear = serde_json::to_vec(
+            &json!({"version":2,"adapters":{"delivery":self.authentication.provider.is_some(),"credentials":self.authentication.credentials.is_some(),"federation":self.authentication.federation.is_some()},"binding":self.storage_binding()?,
             "signer":self.signer.private_key_to_der()?.as_slice(),"authentication":self.authentication,"oauth":self.oauth,
             "device":self.device.as_ref().map(|k|k.public_key_to_der()).transpose()?,
             "transport":self.transport.as_ref().map(|k|k.public_key_to_der()).transpose()?,
             "hello":self.hello.as_ref().map(|k|k.public_key_to_der()).transpose()?,
-            "sessions":self.sessions,"codes":self.codes,"refresh":self.refresh,"access":self.access,"nonces":self.nonces,"prts":self.prts}))?;
+            "sessions":self.sessions,"codes":self.codes,"refresh":self.refresh,"access":self.access,"nonces":self.nonces,"prts":self.prts}),
+        )?;
         let iv = random::<12>()?;
         let mut tag = [0; 16];
         let encrypted = encrypt_aead(
             Cipher::aes_256_gcm(),
             &storage.key,
             Some(&iv),
-            b"mittelblau-state-v1",
+            b"mittelblau-state-v2",
             &clear,
             &mut tag,
         )?;
@@ -134,6 +178,9 @@ impl EntraServer {
         if result.is_err() {
             let _ = fs::remove_file(temporary);
         }
+        if result.is_ok() {
+            self.dirty.set(false);
+        }
         result
     }
     /// Retain the old public key for all access/ID tokens issued before rotation.
@@ -143,6 +190,7 @@ impl EntraServer {
         let old = serde_json::to_value(self.signer.public_key_as_jwk()?)?;
         self.oauth.retired_keys.push((old, self.time()? + 3600));
         let previous = std::mem::replace(&mut self.signer, replacement);
+        self.mark_dirty();
         if let Err(error) = self.checkpoint() {
             self.signer = previous;
             self.oauth.retired_keys.pop();

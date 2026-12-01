@@ -2,8 +2,8 @@ use anyhow::{Result, ensure};
 use mittelblau::{
     crypto::url64,
     server::{EntraServer, authentication::*},
-    test_support::fixture,
 };
+use mittelblau_test_server::fixtures::fixture;
 use openssl::{
     ec::{EcGroup, EcKey},
     nid::Nid,
@@ -23,7 +23,7 @@ pub const PASSWORD: &str = "interop-test-password";
 pub const TAP: &str = "interop-temporary-access-pass";
 pub const NEW_PASSWORD: &str = "new-interop-password-value";
 pub fn initialize(directory: &Path) -> Result<()> {
-    mittelblau::test_support::make_pki(directory)?;
+    mittelblau_test_server::fixtures::make_pki(directory)?;
     let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1)?;
     let key = PKey::from_ec_key(EcKey::generate(&group)?)?;
     fs::write(directory.join("fido.key"), key.private_key_to_pem_pkcs8()?)?;
@@ -69,6 +69,11 @@ pub fn backend(directory: &Path, scenario: &str) -> Result<EntraServer> {
         "totp" | "password-change" => {
             policy.totp = Some(Totp::new(b"12345678901234567890")?);
             policy.password_change_required = scenario == "password-change";
+            // This SDK helper tests the no-MFA change contract. Its subsequent
+            // sign-in explicitly forces MFA; core tests cover MFA-before-change.
+            if scenario == "password-change" {
+                policy.require_mfa = false;
+            }
         }
         "password" | "device" | "rejections" => policy.require_mfa = false,
         "tap" | "tap-stepup" | "broker" => {

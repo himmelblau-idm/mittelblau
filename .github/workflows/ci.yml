@@ -22,6 +22,9 @@ jobs:
       - run: cargo test --locked --no-default-features
       - run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
 
+      - run: cargo test --locked --manifest-path tests/test-server/Cargo.toml
+      - run: cargo clippy --locked --manifest-path tests/test-server/Cargo.toml --all-targets -- -D warnings
+      - run: cargo fmt --manifest-path tests/test-server/Cargo.toml -- --check
       - run: cargo fmt --all -- --check
         if: always()
 
@@ -48,6 +51,7 @@ jobs:
           test -n "$client_source"
           python3 tests/interop/inventory.py --source "$client_source/src"
       - name: Run all client scenarios with loopback-only networking
+        id: lib_scenarios
         run: |
           mkdir -p interop-reports
           sudo env CI=true INTEROP_REPORT_DIR="$PWD/interop-reports" unshare --net -- bash -euc '
@@ -55,13 +59,13 @@ jobs:
             tests/interop/run_all.sh tests/interop/target/debug/mittelblau-client-interop
           '
       - name: Require runtime evidence for every inventoried request shape
-        if: always()
+        if: always() && steps.lib_scenarios.outcome != 'skipped'
         run: |
           client_source=$(find "${CARGO_HOME:-$HOME/.cargo}/registry/src" -maxdepth 2 -type d -name libhimmelblau-0.8.47 -print -quit)
           test -n "$client_source"
           python3 tests/interop/inventory.py --source "$client_source/src" --reports interop-reports
       - name: Publish sanitized request and coverage reports
-        if: always()
+        if: always() && steps.lib_scenarios.outcome != 'skipped'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: libhimmelblau-request-coverage
@@ -100,6 +104,7 @@ jobs:
           python3 tests/research-clients/prepare_aadinternals.py .clients/aadinternals
       - run: cargo build --locked --manifest-path tests/interop/Cargo.toml
       - name: ROADtools and AADInternals against Mittelblau with loopback-only networking
+        id: research_scenarios
         run: |
           mkdir -p research-client-reports
           powershell=$(command -v pwsh)
@@ -108,10 +113,10 @@ jobs:
             tests/research-clients/run_suite.sh tests/interop/target/debug/mittelblau-client-interop               .research-venv/bin/python "$POWERSHELL_EXECUTABLE" .clients/roadtools .clients/aadinternals
           '
       - name: Require complete external-client outcomes and request witnesses
-        if: always()
+        if: always() && steps.research_scenarios.outcome != 'skipped'
         run: python3 tests/research-clients/check_reports.py research-client-reports
       - name: Publish sanitized research-client results
-        if: always()
+        if: always() && steps.research_scenarios.outcome != 'skipped'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: research-client-interoperability

@@ -202,6 +202,9 @@ impl SecurityKey {
 
 /// A code is delivered out of band; a voice call may instead be approved or denied.
 /// Implementations must authenticate their callbacks before returning a decision.
+/// Delivery arguments contain secrets and personal data. Never log codes,
+/// transaction handles or unmasked principals; apply gateway deadlines and use
+/// separate redacted operational identifiers for diagnostics.
 pub trait DeliveryProvider: Send + Sync {
     fn send(&self, user: &str, method: &str, transaction: &str, code: &str) -> Result<()>;
     fn poll(&self, _transaction: &str) -> Result<DeliveryStatus> {
@@ -257,6 +260,8 @@ impl Default for AuthenticationPolicy {
 pub(super) struct AuthenticationState {
     pub password_changes: HashMap<String, super::password_change::PasswordChange>,
     pub policy: AuthenticationPolicy,
+    #[serde(skip)]
+    pub policy_configured: bool,
     pending: HashMap<String, MfaSession>,
     failures: u32,
     blocked_until: u64,
@@ -290,15 +295,59 @@ fn normalized_method(method: &str) -> &str {
     }
 }
 impl AuthenticationState {
+    /// Merge durable replay state into explicitly supplied current credentials.
+    /// Runtime adapters are owned by the embedder, never by a snapshot.
+    pub(super) fn retain_runtime_configuration(&mut self, mut live: Self) -> bool {
+        let configured = live.policy_configured
+            || live.provider.is_some()
+            || live.credentials.is_some()
+            || live.federation.is_some();
+        if live.policy_configured {
+            if let (Some(current), Some(stored)) = (&mut live.policy.totp, &self.policy.totp)
+                && current.secret == stored.secret
+            {
+                current.last_step = current.last_step.max(stored.last_step);
+            }
+            for current in &mut live.policy.security_keys {
+                if let Some(stored) = self.policy.security_keys.iter().find(|stored| {
+                    stored.credential_id == current.credential_id
+                        && stored.public_key_der == current.public_key_der
+                        && stored.rp_id == current.rp_id
+                }) {
+                    current.sign_count = current.sign_count.max(stored.sign_count);
+                }
+            }
+            if let (Some(current), Some(stored)) = (&mut live.policy.tap, &self.policy.tap)
+                && current.digest == stored.digest
+                && current.starts == stored.starts
+                && current.expires == stored.expires
+                && current.single_use == stored.single_use
+            {
+                current.used |= stored.used;
+                current.last_used = current.last_used.max(stored.last_used);
+            }
+            self.policy = live.policy;
+            self.policy_configured = true;
+        }
+        self.provider = live.provider.take();
+        self.credentials = live.credentials.take();
+        self.federation = live.federation.take();
+        if configured {
+            self.clear_pending();
+        }
+        configured
+    }
     pub(super) fn clear_pending(&mut self) {
         self.pending.clear();
         self.password_changes.clear();
     }
-    pub(super) fn expire(&mut self, time: u64) {
+    pub(super) fn expire(&mut self, time: u64) -> bool {
+        let before = self.deliveries.len() + self.pending.len() + self.password_changes.len();
         self.deliveries
             .retain(|sent| sent.saturating_add(300) > time);
         self.pending.retain(|_, s| s.login.expires > time);
         self.password_changes.retain(|_, s| s.login.expires > time);
+        before != self.deliveries.len() + self.pending.len() + self.password_changes.len()
     }
 }
 impl EntraServer {
@@ -361,8 +410,11 @@ impl EntraServer {
                 );
             }
         }
+        self.mark_dirty();
+        self.authentication.policy_configured = true;
         self.authentication.policy = policy;
         self.authentication.clear_pending();
+        self.oauth.clear_device_authorizations();
         self.sessions.clear();
         self.codes.clear();
         self.refresh.clear();
@@ -371,9 +423,12 @@ impl EntraServer {
         Ok(())
     }
     pub fn set_delivery_provider(&mut self, provider: Arc<dyn DeliveryProvider>) {
+        self.mark_dirty();
         self.authentication.provider = Some(provider);
     }
     pub fn replace_tap(&mut self, tap: Option<TemporaryAccessPass>) {
+        self.mark_dirty();
+        self.authentication.policy_configured = true;
         self.authentication.policy.legacy_tap = false;
         self.authentication.policy.tap = tap;
     }
@@ -537,14 +592,17 @@ impl EntraServer {
             Failure::InvalidGrant,
             "invalid credentials",
         )?;
-        if self.authentication.policy.password_change_required {
-            return self.change_password_page(id, session);
-        }
         session.selection.amr = vec!["pwd".into()];
         if !self.authentication.policy.require_mfa && !session.selection.force_mfa {
-            return Ok(Reply::redirect(self.code(session.selection)?));
+            return self.finish_login(id, session);
         }
         self.start_mfa(id, session)
+    }
+    pub(super) fn finish_login(&mut self, id: String, login: LoginSession) -> Result<Reply> {
+        if self.authentication.policy.password_change_required {
+            return self.change_password_page(id, login);
+        }
+        Ok(Reply::redirect(self.code(login.selection)?))
     }
     pub(super) fn start_mfa(&mut self, id: String, mut session: LoginSession) -> Result<Reply> {
         session.flow = handle()?;
@@ -639,23 +697,22 @@ impl EntraServer {
         let session = self
             .authentication
             .pending
-            .get_mut(&id)
+            .get(&id)
             .ok_or_else(|| reject(Failure::InvalidGrant, "unknown MFA session"))?;
         require(
             session.method.is_none(),
             Failure::InvalidGrant,
             "MFA already begun",
         )?;
-        session.method = Some(method.into());
-        session.login.flow = handle()?;
-        session.login.context = handle()?;
-        if method != "PhoneAppOTP" {
+        let next_flow = handle()?;
+        let next_context = handle()?;
+        let time = self.time()?;
+        let code_hash = if method != "PhoneAppOTP" {
             require(
                 self.authentication.deliveries.len() < 5,
                 Failure::InvalidGrant,
                 "delivery limit exceeded",
             )?;
-            self.authentication.deliveries.push((self.clock)()?);
             // Rejection sampling avoids a biased six-digit code.
             let n = loop {
                 let n = u32::from_be_bytes(random::<4>()?);
@@ -668,8 +725,23 @@ impl EntraServer {
                 .provider
                 .as_ref()
                 .ok_or_else(|| reject(Failure::InvalidGrant, "delivery unavailable"))?
-                .send(&self.config.user, method, &session.transaction, &code)?;
-            session.code_hash = Some(openssl::sha::sha256(code.as_bytes()).to_vec());
+                .send(&self.config.user, method, &session.transaction, &code)
+                .map_err(|_| reject(Failure::InvalidGrant, "MFA delivery unavailable"))?;
+            Some(openssl::sha::sha256(code.as_bytes()).to_vec())
+        } else {
+            None
+        };
+        let session = self
+            .authentication
+            .pending
+            .get_mut(&id)
+            .ok_or_else(|| reject(Failure::InvalidGrant, "unknown MFA session"))?;
+        session.method = Some(method.into());
+        session.login.flow = next_flow;
+        session.login.context = next_context;
+        session.code_hash = code_hash;
+        if method != "PhoneAppOTP" {
+            self.authentication.deliveries.push(time);
         }
         Self::mfa_response(session, true, false)
     }
@@ -818,7 +890,7 @@ impl EntraServer {
                 .selection
                 .amr
                 .extend(["tap".into(), "mfa".into()]);
-            return Ok(Reply::redirect(self.code(pending.login.selection)?));
+            return self.finish_login(id, pending.login);
         }
         let id = self.mfa_session_id(
             parameter(form, "flowToken")?,
@@ -856,7 +928,7 @@ impl EntraServer {
             "mfa".into(),
         ]);
         self.event("mfa_authenticated")?;
-        Ok(Reply::redirect(self.code(session.login.selection)?))
+        self.finish_login(id, session.login)
     }
     pub(super) fn fido_challenge(&mut self, query: &HashMap<String, String>) -> Result<Reply> {
         require(
@@ -959,11 +1031,13 @@ impl EntraServer {
             .unwrap_or(false);
         self.record_mfa(valid)?;
         require(valid, Failure::InvalidGrant, "invalid WebAuthn assertion")?;
-        let mut selection = session.login.selection;
+        let mut login = session.login;
+        let selection = &mut login.selection;
         let response = assertion.get("response").unwrap_or(&assertion);
         let auth = unurl64(field(response, "authenticatorData")?)?;
         let mfa = auth.get(32).is_some_and(|flags| flags & 4 != 0)
-            || selection.amr.iter().any(|a| a == "pwd" || a == "mfa");
+            || selection.amr.iter().any(|a| a == "pwd")
+            || has_mfa(&selection.amr);
         require(
             mfa || !(selection.force_mfa || self.authentication.policy.require_mfa),
             Failure::InteractionRequired,
@@ -974,6 +1048,6 @@ impl EntraServer {
             selection.amr.push("mfa".into());
         }
         self.event("fido_authenticated")?;
-        Ok(Reply::redirect(self.code(selection)?))
+        self.finish_login(id, login)
     }
 }

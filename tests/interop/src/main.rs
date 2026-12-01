@@ -24,7 +24,8 @@ async fn main() -> Result<()> {
     match mode.as_str() {
         "init" => profiles::initialize(directory)?,
         "server" => {
-            let mut server = profiles::backend(directory, scenario)?;
+            let mut server =
+                mittelblau_test_server::TestServer::new(profiles::backend(directory, scenario)?);
             let http = tiny_http::Server::https(
                 ("0.0.0.0", 443),
                 tiny_http::SslConfig {

@@ -19,6 +19,12 @@ impl EntraServer {
             Failure::InvalidGrant,
             "directory password changes require directory integration",
         )?;
+        require(
+            !(self.authentication.policy.require_mfa || login.selection.force_mfa)
+                || has_mfa(&login.selection.amr),
+            Failure::InteractionRequired,
+            "MFA required before password change",
+        )?;
         login.flow = handle()?;
         login.context = handle()?;
         login.canary = handle()?;
@@ -46,6 +52,13 @@ impl EntraServer {
             .find(|(_, job)| job.login.context == context && job.login.flow == flow)
             .map(|(id, _)| id.clone())
             .ok_or_else(|| reject(Failure::InvalidGrant, "unknown password-change job"))?;
+        let job = &self.authentication.password_changes[&id];
+        require(
+            !(self.authentication.policy.require_mfa || job.login.selection.force_mfa)
+                || has_mfa(&job.login.selection.amr),
+            Failure::InteractionRequired,
+            "MFA required before password change",
+        )?;
         match path {
             "/common/sspr/begin" => {
                 let user = self.config.user.clone();

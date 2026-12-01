@@ -1964,12 +1964,25 @@ dependencies = [
  "kanidm-hsm-crypto",
  "libhimmelblau",
  "mittelblau",
+ "mittelblau-test-server",
  "openssl",
  "reqwest",
  "serde_json",
  "tiny_http",
  "tokio",
  "tracing-subscriber",
+ "url",
+]
+
+[[package]]
+name = "mittelblau-test-server"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "mittelblau",
+ "openssl",
+ "serde_json",
+ "tiny_http",
  "url",
 ]
 

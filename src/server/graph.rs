@@ -23,6 +23,7 @@ impl EntraServer {
                 ))),
             "unsupported user attribute"
         );
+        self.mark_dirty();
         self.oauth.user_attributes = attributes;
         Ok(())
     }
@@ -47,6 +48,13 @@ impl EntraServer {
                 GRAPH_AUDIENCES,
                 "UserAuthenticationMethod.ReadWrite.All",
             )?;
+            if matches!(method, "POST" | "DELETE") {
+                require(
+                    has_mfa(&self.bearer_grant(request)?.selection.amr),
+                    Failure::Forbidden,
+                    "MFA required to manage authentication methods",
+                )?;
+            }
             let (user, suffix) = match parts.as_slice() {
                 [
                     "",

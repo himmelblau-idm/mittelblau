@@ -1,9 +1,10 @@
 # Implementation status
 
 Mittelblau exposes one Entra-compatible implementation through `server::EntraServer`.
-The default build includes protocol behavior; `test-support` only adds fixtures,
-fault injection and observation endpoints. Existing TAP/device/Hello/PRT CI paths
-remain part of the same implementation.
+Default and all-feature builds expose the same protocol behavior. The separate
+`tests/test-server` crate owns fixture credentials, fault injection and control
+endpoints and consumes only public APIs. `test-support` is a compatibility no-op.
+Existing TAP/device/Hello/PRT CI paths exercise that shared implementation.
 
 ## Authentication
 
@@ -88,8 +89,13 @@ corruption fail closed. A dispatch storage failure stops further dispatch.
 Snapshots require a private local directory and a single writer. The embedding
 application owns the 256-bit encryption key; do not store it alongside the
 snapshot. Snapshot rollback is outside this storage model. Call `checkpoint()`
-after trusted configuration/enrollment APIs outside dispatch, and attach runtime
-providers after restoring. `rotate_signing_key()` commits the new private key and
+after trusted configuration/enrollment APIs outside dispatch. Attach runtime
+providers and configure current policy **before** restoring. Current explicit
+policy/providers win; matching credential replay counters retain their high-water
+marks and prior grants are revoked. Provider-dependent snapshots refuse restore
+without those adapters. Version 2 snapshots intentionally reject the earlier
+experimental format. Read-only requests do not rewrite an unchanged snapshot.
+See [embedding and restore ownership](docs/EMBEDDING.md). `rotate_signing_key()` commits the new private key and
 retained public keys together; old JWKS remain for previously issued tokens.
 
 ## Validation and TODO scope

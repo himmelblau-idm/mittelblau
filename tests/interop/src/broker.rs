@@ -15,7 +15,7 @@ use kanidm_hsm_crypto::{
     AuthValue,
     provider::{BoxedDynTpm, SoftTpm, Tpm},
 };
-use mittelblau::test_support::{DEVICE, DOMAIN, GROUP, OID, TENANT, USER};
+use mittelblau_test_server::fixtures::{DEVICE, DOMAIN, GROUP, OID, TENANT, USER};
 use serde_json::{Value, json};
 use std::{fs, path::Path};
 
@@ -100,23 +100,51 @@ pub async fn run(_directory: &Path) -> Result<()> {
         token.amr_mfa().map_err(client_error)?,
         "renewal/v1 SSO lost assurance"
     );
-    for nonce in [None, Some("interop-browser-nonce")] {
-        let cookie = app
-            .acquire_prt_sso_cookie_with_nonce(&renewed, nonce, &mut tpm, &storage)
-            .await
-            .map_err(client_error)?;
-        let payload = if let Some(nonce) = nonce {
-            json!({"cookie":cookie,"nonce":nonce})
-        } else {
-            json!({"cookie":cookie})
-        };
-        let response = http()?
-            .post("https://login.microsoftonline.com/__cookie")
-            .json(&payload)
-            .send()
-            .await?;
-        ensure!(response.status().is_success(), "SSO cookie proof rejected");
-    }
+    let timed_cookie = app
+        .acquire_prt_sso_cookie_with_nonce(&renewed, None, &mut tpm, &storage)
+        .await
+        .map_err(client_error)?;
+    let (_, timed_payload) = mittelblau::crypto::inspect_jwt(&timed_cookie)?;
+    ensure!(
+        timed_payload["iat"].is_number() && timed_payload.get("request_nonce").is_none(),
+        "invalid time-cookie structure"
+    );
+    let challenge: Value = http()?
+        .post(format!("{}/oauth2/token", authority()))
+        .form(&[("grant_type", "srv_challenge")])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let cookie = app
+        .acquire_prt_sso_cookie_with_nonce(
+            &renewed,
+            Some(challenge["Nonce"].as_str().context("missing nonce")?),
+            &mut tpm,
+            &storage,
+        )
+        .await
+        .map_err(client_error)?;
+    // Validate signature, fresh nonce and assurance through the real public
+    // authorization endpoint, without a test-only verification backdoor.
+    let response = http()?
+        .get(url::Url::parse_with_params(
+            &format!("{}/oauth2/authorize", authority()),
+            &[
+                ("client_id", "ci"),
+                ("response_type", "code"),
+                ("redirect_uri", "https://example.test/callback"),
+                ("resource", GRAPH),
+            ],
+        )?)
+        .header("x-ms-refreshtokencredential", cookie)
+        .send()
+        .await?;
+    ensure!(
+        response.status().is_redirection(),
+        "browser cookie proof rejected"
+    );
     let drs = himmelblau::discovery::Services::new(
         enrollment
             .access_token

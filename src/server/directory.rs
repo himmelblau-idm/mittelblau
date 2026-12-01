@@ -22,6 +22,7 @@ pub trait FederationProvider: Send + Sync {
 }
 impl EntraServer {
     pub fn set_credential_provider(&mut self, provider: Arc<dyn CredentialProvider>) {
+        self.mark_dirty();
         self.authentication.credentials = Some(provider);
     }
     pub fn set_federation_provider(
@@ -34,6 +35,7 @@ impl EntraServer {
             url.scheme() == "https" && url.host_str().is_some() && url.fragment().is_none(),
             "federation requires HTTPS"
         );
+        self.mark_dirty();
         self.authentication.federation = Some((login_url.into(), provider));
         Ok(())
     }
@@ -74,7 +76,7 @@ impl EntraServer {
         {
             return self.start_mfa(id, session);
         }
-        Ok(Reply::redirect(self.code(session.selection)?))
+        self.finish_login(id, session)
     }
 }
 

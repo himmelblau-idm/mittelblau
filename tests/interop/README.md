@@ -28,16 +28,18 @@ Microsoft/AD FS/Intune traffic impossible. Each scenario has a finite timeout.
 | --- | --- |
 | `totp` | Password → credential negotiation → BeginAuth → recoverable wrong OTP → EndAuth → ProcessAuth → code → refresh, preserving actual MFA. |
 | `password` | ROPC rejection/success, optional-MFA direct code, refresh without elevation, public PKCE generation/redemption and code replay. Browser-form completion uses a labelled browser fixture. |
-| `password-change` | Expired-password page, SSPR begin/poll/confirm, then MFA with the replacement password. |
+| `password-change` | Expired-password page and SSPR begin/poll/confirm under optional MFA, then explicit MFA with the replacement password; see limitation below. |
 | `tap`, `tap-stepup` | Single-use TAP passwordlessly and as a post-password AccessPass on ProcessAuth. |
 | `sms`, `telephony` | Delivered-code retry/completion; ConsolidatedTelephony must complete as OneWaySMS. Delivery uses a local test provider, never a messaging service. |
 | `voice`, `voice-mobile`, `voice-alternate`, `voice-denied` | All three native voice method IDs, initial pending poll, five-second cadence, approval and terminal denial. |
 | `fido` | Passwordless FIDO and password + FidoKey using actual P-256 signatures from an independently provisioned software authenticator; counter advancement and MFA recognition. No physical-key claim. |
 | `device` | Device initialization, pending, slow_down, authenticated explicit approval, real client token polling, replay rejection and explicit denial. |
-| `broker` | TAP enrollment token, DRS discovery/nonces, SoftTPM CSR/device/transport keys, device-signed PRT bootstrap, PRT v3 access, legacy renewal and v1 SSO, time/nonce-bound browser cookies, Hello provisioning/sign-in and wrong PIN, Graph discovery/users/pagination/attributes; actual client attempts for unsupported P2P/SID/SSH/PoP operations. |
+| `broker` | TAP enrollment token, DRS discovery/nonces, SoftTPM CSR/device/transport keys, device-signed PRT bootstrap, PRT v3 access, legacy renewal and v1 SSO, time-cookie structure and nonce-bound cookie authorization, Hello provisioning/sign-in and wrong PIN, Graph discovery/users/pagination/attributes; actual client attempts for unsupported P2P/SID/SSH/PoP operations. |
 | `rejections` | Actual confidential-secret client credentials; OBO denial; actual Intune enrollment/details/status/policies/compliance/version-index attempts; labelled local rejection probes for excluded/unreachable private continuations. |
 
-The HTTPS test transport dispatches every request into a real EntraServer. It
+The HTTPS test transport wraps a real EntraServer with the separate
+`mittelblau-test-server` crate. Test controls and fixture material are absent from
+the core crate. Protocol requests use the same public dispatch API as an embedder. It
 captures only method, path without query, grant/protocol purpose, status and
 driver label. No passwords, OTPs, tokens, assertions, signing keys or PKI enter
 the uploaded artifacts. No fixture bypasses the protocol authentication state.
@@ -113,3 +115,17 @@ parsing works. See the upstream report for the source trace.
 
 `scenario-outcomes.json` records every scenario's success/failure after these
 scoped workarounds. Request-shape coverage remains a separate required check.
+
+## Password-change and cookie coverage limits
+
+The pinned client's `handle_password_change` helper accepts only passwords and
+performs SSPR immediately after primary login. It has no MFA challenge callback.
+Its successful password-change scenario therefore uses optional MFA; it does not
+assert that this helper supports required MFA before a change. Core regressions
+separately require MFA before creating or advancing an SSPR job when configured,
+including direct bypass attempts. Subsequent client sign-in explicitly requires MFA.
+
+For the SDK's legacy time-bound cookie, the scenario checks cookie structure and
+issued time only. For its nonce-bound cookie, the scenario obtains a real server
+nonce and authorizes through the public endpoint, verifying the proof and nonce.
+No cookie-verification test backdoor is installed in the library or test server.

@@ -8,5 +8,8 @@
 pub mod crypto;
 pub mod server;
 
-#[cfg(any(test, feature = "test-support"))]
-pub mod test_support;
+#[cfg(test)]
+extern crate self as mittelblau;
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+pub(crate) mod test_support;
