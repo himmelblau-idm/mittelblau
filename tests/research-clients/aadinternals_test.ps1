@@ -42,7 +42,7 @@ function Assert-Token([string]$Token, [bool]$Mfa=$false) {
     $parts = $Token.Split('.')
     Assert-True ($parts.Count -eq 3) 'Expected a signed JWT'
     $head = [Text.Encoding]::UTF8.GetString((Convert-B64ToByteArray $parts[0])) | ConvertFrom-Json
-    $keys = Invoke-RestMethod -Uri "$base/discovery/v2.0/keys"
+    $keys = Invoke-RestMethod -Uri "$base/discovery/v2.0/keys" -Headers @{"x-mittelblau-driver"="fixture"}
     $key = $keys.keys | Where-Object kid -EQ $head.kid
     $rsa = [Security.Cryptography.RSA]::Create()
     try {
