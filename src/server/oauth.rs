@@ -16,6 +16,8 @@ pub(super) struct ConfidentialClient {
 pub(super) struct OAuthState {
     pub user_attributes: Value,
     clients: HashMap<String, ConfidentialClient>,
+    #[serde(skip)]
+    clients_configured: bool,
     devices: HashMap<String, DeviceAuthorization>,
     pub retired_keys: Vec<(Value, u64)>,
 }
@@ -30,7 +32,7 @@ struct DeviceAuthorization {
 }
 impl OAuthState {
     pub(super) fn retain_registered_clients(&mut self, live: &mut Self) -> bool {
-        let configured = !live.clients.is_empty();
+        let configured = live.clients_configured;
         if configured {
             // An explicitly supplied registry is authoritative, including omissions.
             let mut current = std::mem::take(&mut live.clients);
@@ -41,6 +43,7 @@ impl OAuthState {
                 }
             }
             self.clients = current;
+            self.clients_configured = true;
         }
         configured
     }
@@ -59,7 +62,20 @@ impl EntraServer {
     pub(super) fn is_confidential(&self, id: &str) -> bool {
         self.oauth.clients.contains_key(id)
     }
+    /// Explicitly restore the public-client-only configuration, including across
+    /// snapshots. This removes confidential authentication/roles; it does not
+    /// disable client IDs otherwise allowed by ServerConfig. To disable a client,
+    /// remove it from ServerConfig instead.
+    pub fn clear_confidential_clients(&mut self) {
+        self.mark_dirty();
+        self.oauth.clients_configured = true;
+        self.oauth.clients.clear();
+    }
     /// Register application permissions separately from delegated user consent.
+    /// Five failed secrets impose a persisted five-minute per-client cooldown.
+    /// Client IDs are public, so an attacker can deliberately cause this denial
+    /// of service. Embedders must enforce source-aware admission/rate limits at
+    /// their transport boundary; Request deliberately carries no peer identity.
     pub fn register_confidential_client(
         &mut self,
         id: &str,
@@ -72,6 +88,7 @@ impl EntraServer {
             "application secret or roles invalid"
         );
         self.mark_dirty();
+        self.oauth.clients_configured = true;
         self.oauth.clients.insert(
             id.into(),
             ConfidentialClient {

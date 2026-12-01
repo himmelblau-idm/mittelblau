@@ -39,7 +39,8 @@ patches are maintained separately and described in the CI contract.
   canary, session, selected method, expiration and finite attempts. Rotate
   challenge state on BeginAuth and successful EndAuth. ProcessAuth only consumes
   a completed proof. Failed delivery/limit checks preserve the existing page for
-  retry; state and delivery counters commit only after a successful send.
+  retry; challenge state and success counters commit only after a successful
+  send. A separate durable attempt quota bounds uncertain gateway failures.
 * Support trusted enrollment of real RSA/P-256 WebAuthn public keys and verify
   assertions, including RP/origin, challenge bytes, signature, user presence,
   required verification, backup flags and counter. Passwordless FIDO without UV

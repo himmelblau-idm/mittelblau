@@ -952,23 +952,21 @@ impl EntraServer {
             )?;
         }
         let lower = path.to_ascii_lowercase();
-        if (request.method == "GET"
-            && (lower.ends_with("/authorize")
-                || lower.contains("/sas/endauth")
-                || lower.starts_with("/enrollmentserver/nonce/")))
-            || (request.method == "POST"
-                && (lower.ends_with("/token")
-                    || lower.ends_with("/devicecode")
-                    || lower.ends_with("/revoke")
-                    || lower == "/common/device"
-                    || lower == "/common/login"
-                    || lower == "/common/fido"
-                    || lower.starts_with("/common/sas/")
-                    || lower.starts_with("/common/sspr/")
-                    || lower.starts_with("/enrollmentserver/")))
-            || (matches!(request.method.as_str(), "POST" | "DELETE")
-                && lower.contains("/authentication/temporaryaccesspassmethods"))
-        {
+        // Read-only exceptions are explicit. New/unrecognized routes default
+        // to checkpointing, so forgetting a mutating path cannot lose state.
+        let read_only = (request.method == "GET"
+            && (lower == "/"
+                || lower.ends_with("/.well-known/openid-configuration")
+                || lower.ends_with("/discovery/v2.0/keys")
+                || lower.ends_with("/discovery/keys")
+                || lower.ends_with("/openid/userinfo")
+                || lower.starts_with("/v1.0/")
+                || lower.starts_with("/beta/")
+                || lower == "/odc/v2.1/federationprovider"
+                || lower.contains("/userrealm/")
+                || lower.ends_with("/userrealm")))
+            || (request.method == "POST" && lower == "/common/getcredentialtype");
+        if !read_only {
             self.mark_dirty();
         }
         if let Some(reply) = self.graph_route(request, path, &query, &data)? {

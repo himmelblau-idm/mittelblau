@@ -1285,6 +1285,15 @@ fn read_only_requests_do_not_rewrite_encrypted_snapshot() -> Result<()> {
     );
     server.checkpoint()?;
     assert_eq!(initial, fs::read(&path)?);
+    // Unknown/new routes fail toward a checkpoint, rather than silently losing
+    // future mutations because they were omitted from a path-pattern list.
+    assert_eq!(
+        server
+            .dispatch(&request("POST", "/future-route", Value::Null))?
+            .status,
+        404
+    );
+    assert_ne!(initial, fs::read(&path)?);
     assert_eq!(
         server
             .dispatch(&form(
@@ -1373,5 +1382,124 @@ fn provider_backed_snapshot_cannot_silently_fall_back_to_local_passwords() -> Re
     restored.set_credential_provider(Arc::new(RejectingDirectory));
     restored.enable_persistence(&path, [21; 32])?;
     assert!(!restored.verify_password(USER, "correct horse battery staple")?);
+    Ok(())
+}
+
+#[test]
+fn tap_only_startup_update_preserves_stored_mfa_and_password_policy() -> Result<()> {
+    let (directory, mut server, _time) = backend()?;
+    let mut settings = policy()?;
+    settings.password_change_required = true;
+    settings.tap_passwordless = false;
+    server.set_authentication(settings)?;
+    let path = directory.path().join("tap-only.bin");
+    server.enable_persistence(&path, [17; 32])?;
+    let mut live = EntraServer::with_clock(directory.path(), fixture(), || Ok(1_800_000_000))?;
+    live.replace_tap(Some(TemporaryAccessPass::new(
+        "new-test-only-tap",
+        1_799_999_900,
+        1_800_000_900,
+        true,
+    )?));
+    live.enable_persistence(&path, [17; 32])?;
+    assert!(live.authentication.policy.require_mfa);
+    assert!(live.authentication.policy.password_change_required);
+    assert!(!live.authentication.policy.tap_passwordless);
+    assert!(live.authentication.policy.totp.is_some());
+    assert!(
+        live.authentication
+            .policy
+            .password
+            .as_ref()
+            .unwrap()
+            .verify("correct horse battery staple")?
+    );
+    assert!(live.tap_available()?);
+    assert!(!live.authentication.policy.legacy_tap);
+    assert_eq!(password_login(&mut live)?["pgid"], "ConvergedTFA");
+    assert!(live.authentication.password_changes.is_empty());
+    Ok(())
+}
+
+#[test]
+fn explicitly_empty_confidential_registry_is_not_restored_from_snapshot() -> Result<()> {
+    let (directory, mut server, _time) = backend()?;
+    server.register_confidential_client("ci", "test-only-application-secret", HashMap::new())?;
+    let path = directory.path().join("empty-clients.bin");
+    server.enable_persistence(&path, [18; 32])?;
+    let mut live = EntraServer::with_clock(directory.path(), fixture(), || Ok(1_800_000_000))?;
+    live.clear_confidential_clients();
+    live.enable_persistence(&path, [18; 32])?;
+    assert!(!live.is_confidential("ci"));
+    // Without a confidential registration this client cannot mint app roles.
+    assert_eq!(
+        live.dispatch(&form(
+            "/common/oauth2/token",
+            &[
+                ("client_id", "ci"),
+                ("client_secret", "test-only-application-secret"),
+                ("grant_type", "client_credentials"),
+                ("resource", GRAPH),
+            ]
+        ))?
+        .status,
+        400
+    );
+    Ok(())
+}
+
+#[test]
+fn uncertain_delivery_failures_are_bounded_without_bricking_totp_retry() -> Result<()> {
+    let (directory, mut server, _time) = backend()?;
+    let mut settings = policy()?;
+    settings.delivery_methods = vec![DeliveryMethod {
+        id: "OneWaySMS".into(),
+        display: "***1234".into(),
+    }];
+    server.set_authentication(settings.clone())?;
+    let gateway = Arc::new(FailingDelivery {
+        attempts: AtomicU64::new(0),
+    });
+    server.set_delivery_provider(gateway.clone());
+    let page = password_login(&mut server)?;
+    for _ in 0..10 {
+        assert!(begin(&mut server, &page, "OneWaySMS").is_err());
+    }
+    assert!(begin(&mut server, &page, "OneWaySMS").is_err());
+    assert_eq!(gateway.attempts.load(Ordering::SeqCst), 10);
+    let events = server.take_protocol_events();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e["event"] == "mfa_delivery_failed")
+            .count(),
+        10
+    );
+    assert!(!serde_json::to_string(&events)?.contains(USER));
+    let path = directory.path().join("failed-delivery-attempts.bin");
+    server.enable_persistence(&path, [19; 32])?;
+    let mut live = EntraServer::with_clock(directory.path(), fixture(), || Ok(1_800_000_000))?;
+    live.set_authentication(settings)?;
+    live.set_delivery_provider(gateway.clone());
+    live.enable_persistence(&path, [19; 32])?;
+    let restored_page = password_login(&mut live)?;
+    assert!(begin(&mut live, &restored_page, "OneWaySMS").is_err());
+    assert_eq!(
+        gateway.attempts.load(Ordering::SeqCst),
+        10,
+        "restart reset attempt quota"
+    );
+    assert!(begin(&mut live, &restored_page, "PhoneAppOTP").is_ok());
+    let challenge = begin(&mut server, &page, "PhoneAppOTP")?;
+    assert_eq!(
+        end(
+            &mut server,
+            &page,
+            &challenge,
+            "PhoneAppOTP",
+            &independent_totp(1_800_000_000)?
+        )?["Success"],
+        true
+    );
     Ok(())
 }

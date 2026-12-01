@@ -262,12 +262,16 @@ pub(super) struct AuthenticationState {
     pub policy: AuthenticationPolicy,
     #[serde(skip)]
     pub policy_configured: bool,
+    #[serde(skip)]
+    tap_configured: bool,
     pending: HashMap<String, MfaSession>,
     failures: u32,
     blocked_until: u64,
     mfa_failures: u32,
     mfa_blocked_until: u64,
     deliveries: Vec<u64>,
+    #[serde(default)]
+    delivery_attempts: Vec<u64>,
     #[serde(skip)]
     pub provider: Option<Arc<dyn DeliveryProvider>>,
     #[serde(skip)]
@@ -299,9 +303,20 @@ impl AuthenticationState {
     /// Runtime adapters are owned by the embedder, never by a snapshot.
     pub(super) fn retain_runtime_configuration(&mut self, mut live: Self) -> bool {
         let configured = live.policy_configured
+            || live.tap_configured
             || live.provider.is_some()
             || live.credentials.is_some()
             || live.federation.is_some();
+        if (live.policy_configured || live.tap_configured)
+            && let (Some(current), Some(stored)) = (&mut live.policy.tap, &self.policy.tap)
+            && current.digest == stored.digest
+            && current.starts == stored.starts
+            && current.expires == stored.expires
+            && current.single_use == stored.single_use
+        {
+            current.used |= stored.used;
+            current.last_used = current.last_used.max(stored.last_used);
+        }
         if live.policy_configured {
             if let (Some(current), Some(stored)) = (&mut live.policy.totp, &self.policy.totp)
                 && current.secret == stored.secret
@@ -317,18 +332,13 @@ impl AuthenticationState {
                     current.sign_count = current.sign_count.max(stored.sign_count);
                 }
             }
-            if let (Some(current), Some(stored)) = (&mut live.policy.tap, &self.policy.tap)
-                && current.digest == stored.digest
-                && current.starts == stored.starts
-                && current.expires == stored.expires
-                && current.single_use == stored.single_use
-            {
-                current.used |= stored.used;
-                current.last_used = current.last_used.max(stored.last_used);
-            }
             self.policy = live.policy;
             self.policy_configured = true;
+        } else if live.tap_configured {
+            self.policy.tap = live.policy.tap;
+            self.policy.legacy_tap = live.policy.legacy_tap;
         }
+        self.tap_configured = live.tap_configured;
         self.provider = live.provider.take();
         self.credentials = live.credentials.take();
         self.federation = live.federation.take();
@@ -342,12 +352,21 @@ impl AuthenticationState {
         self.password_changes.clear();
     }
     pub(super) fn expire(&mut self, time: u64) -> bool {
-        let before = self.deliveries.len() + self.pending.len() + self.password_changes.len();
+        let before = self.deliveries.len()
+            + self.delivery_attempts.len()
+            + self.pending.len()
+            + self.password_changes.len();
         self.deliveries
+            .retain(|sent| sent.saturating_add(300) > time);
+        self.delivery_attempts
             .retain(|sent| sent.saturating_add(300) > time);
         self.pending.retain(|_, s| s.login.expires > time);
         self.password_changes.retain(|_, s| s.login.expires > time);
-        before != self.deliveries.len() + self.pending.len() + self.password_changes.len()
+        before
+            != self.deliveries.len()
+                + self.delivery_attempts.len()
+                + self.pending.len()
+                + self.password_changes.len()
     }
 }
 impl EntraServer {
@@ -426,9 +445,11 @@ impl EntraServer {
         self.mark_dirty();
         self.authentication.provider = Some(provider);
     }
+    /// Replace only TAP configuration. At startup this overrides the stored TAP,
+    /// while preserving stored password, MFA and other credential policy.
     pub fn replace_tap(&mut self, tap: Option<TemporaryAccessPass>) {
         self.mark_dirty();
-        self.authentication.policy_configured = true;
+        self.authentication.tap_configured = true;
         self.authentication.policy.legacy_tap = false;
         self.authentication.policy.tap = tap;
     }
@@ -713,6 +734,14 @@ impl EntraServer {
                 Failure::InvalidGrant,
                 "delivery limit exceeded",
             )?;
+            require(
+                self.authentication.delivery_attempts.len() < 10,
+                Failure::InvalidGrant,
+                "delivery attempt limit exceeded",
+            )?;
+            // Attempts are bounded separately from successful deliveries: an
+            // uncertain gateway error cannot cause unbounded repeated sends.
+            self.authentication.delivery_attempts.push(time);
             // Rejection sampling avoids a biased six-digit code.
             let n = loop {
                 let n = u32::from_be_bytes(random::<4>()?);
@@ -721,12 +750,18 @@ impl EntraServer {
                 }
             };
             let code = format!("{n:06}");
-            self.authentication
+            let sent = self
+                .authentication
                 .provider
                 .as_ref()
                 .ok_or_else(|| reject(Failure::InvalidGrant, "delivery unavailable"))?
-                .send(&self.config.user, method, &session.transaction, &code)
-                .map_err(|_| reject(Failure::InvalidGrant, "MFA delivery unavailable"))?;
+                .send(&self.config.user, method, &session.transaction, &code);
+            if sent.is_err() {
+                // Never format an arbitrary provider error: it may contain the
+                // code, destination or transaction. Providers own redacted detail.
+                self.event("mfa_delivery_failed")?;
+                return Err(reject(Failure::InvalidGrant, "MFA delivery unavailable"));
+            }
             Some(openssl::sha::sha256(code.as_bytes()).to_vec())
         } else {
             None
