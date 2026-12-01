@@ -296,20 +296,22 @@ async fn graph(token: &himmelblau::auth::UserToken) -> Result<()> {
         .request_user_groups_by_user_id(bearer, OID)
         .await
         .map_err(client_error)?;
-    // Keep exercising all remaining requests, then propagate this client
-    // failure. Known issues are tracked, never converted to passing assertions.
-    let group_lookup_error = match graph.request_group(bearer, "ci-users").await {
+    // The published helper is unused by Himmelblau's normal membership path.
+    // Tolerate only its reported collection-decoding defect; still validate the
+    // real collection below and reject every other client failure.
+    match graph.request_group(bearer, "ci-users").await {
         Ok(group) => {
             ensure!(group.id == GROUP, "wrong group returned by client");
-            None
         }
-        Err(error) => {
+        Err(himmelblau::error::MsalError::InvalidJson(message))
+            if message.contains("missing field `displayName`") =>
+        {
             eprintln!(
-                "KNOWN ISSUE LH-GRAPH-COLLECTION (https://github.com/himmelblau-idm/himmelblau/issues/2077): {error:?}"
+                "::warning title=Known libhimmelblau issue 2077::request_group cannot decode a Graph collection; independent response validation remains enabled. https://github.com/himmelblau-idm/himmelblau/issues/2077"
             );
-            Some(client_error(error))
         }
-    };
+        Err(error) => return Err(client_error(error)),
+    }
     let group: Value = http()?
         .get(url::Url::parse_with_params(
             "https://graph.microsoft.com/v1.0/groups",
@@ -322,8 +324,10 @@ async fn graph(token: &himmelblau::auth::UserToken) -> Result<()> {
         .json()
         .await?;
     ensure!(
-        group["value"][0]["id"] == GROUP,
-        "Graph collection response lost the group"
+        group["value"][0]["id"] == GROUP
+            && group["value"][0]["displayName"] == "ci-users"
+            && group.get("displayName").is_none(),
+        "Graph collection response lost the group or used a nonstandard envelope"
     );
     graph
         .request_all_users_with_extension_attributes(bearer)
@@ -363,9 +367,7 @@ async fn graph(token: &himmelblau::auth::UserToken) -> Result<()> {
         graph.intune_service_endpoints(bearer).await.is_err(),
         "invented Intune endpoints"
     );
-    if let Some(error) = group_lookup_error {
-        return Err(error.context("LH-GRAPH-COLLECTION: upstream client defect; see docs/bugs/libhimmelblau-graph-request-group.md"));
-    }
+
     Ok(())
 }
 pub async fn rejections() -> Result<()> {

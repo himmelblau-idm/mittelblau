@@ -72,9 +72,9 @@ client code. The gate is source/request-shape accountability, not instrumented
 Rust line/branch coverage, and does not claim every possible input combination.
 
 One pinned-client defect is explicit: `Graph::request_group` sends a collection
-filter query but deserializes a single GroupObject. CI propagates its InvalidJson after attempting the remaining requests, so
-the broker scenario and job fail. An independent fixture verifies the correct
-Graph collection response.
+filter query but deserializes a single GroupObject. CI tolerates only the reported
+missing-displayName decoding error and independently validates the collection.
+All other client failures still fail the scenario.
 Mittelblau does not return a non-Graph response to make that client defect green.
 
 ## Findings driven by the external client
@@ -90,20 +90,26 @@ Mittelblau does not return a non-Graph response to make that client defect green
   interpreting their request as an ordinary PRT renewal or bearer refresh.
 
 
-## Known client issues remain blocking
+## Known client issues and scoped workarounds
 
-[known-issues.json](known-issues.json) tracks component, affected version,
-reproducer and filed issue. It is documentation, not an allowlist. There are no
-xfails, skipped assertions or continue-on-error settings for client defects.
+[known-issues.json](known-issues.json) documents both open upstream issues and the
+explicitly authorized CI workarounds. No job uses `continue-on-error`.
 
 * [Himmelblau #2077](https://github.com/himmelblau-idm/himmelblau/issues/2077):
-  Graph collection decoding fails the broker scenario after the rest of its
-  request coverage is attempted.
+  tolerate only `InvalidJson` containing ``missing field `displayName` `` from
+  `request_group`. The server must still return the correct collection envelope,
+  group ID and display name. Other errors and wrong successful results fail.
+  A fixed client can return the correct group normally; no expected-failure
+  assertion forces it to remain broken. CI emits a warning when the workaround
+  is exercised.
 * [Himmelblau #2078](https://github.com/himmelblau-idm/himmelblau/issues/2078):
-  a separate CI job compiles the real public-client-only consumer in
-  tests/public-client-features and fails while the published configuration is
-  broken.
+  enable `broker`, matching Himmelblau and covering enrollment, Hello and PRT.
+  The separate public-client-only build has been removed.
 
-`scenario-outcomes.json` records every scenario's actual success/failure. The
-request-shape inventory can be complete while a client scenario fails; these are
-separate CI checks, and both outcomes remain visible.
+`request_group` is exercised as part of the library API inventory, although
+Himmelblau's current provider does not call it. Normal login uses
+`request_user_groups_by_user_id` and caches those memberships; its collection
+parsing works. See the upstream report for the source trace.
+
+`scenario-outcomes.json` records every scenario's success/failure after these
+scoped workarounds. Request-shape coverage remains a separate required check.

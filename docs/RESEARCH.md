@@ -101,15 +101,31 @@ the ROADtools 24-byte form is also accepted.
 
 Published libhimmelblau 0.8.47's Graph::request_group decodes a collection filter
 response as a single GroupObject. CI preserves the correct Graph response,
-propagates the InvalidJson as a blocking failure after attempting remaining
-requests, and separately validates the returned collection.
+tolerates only the reported missing-displayName InvalidJson from that helper,
+and separately validates the returned collection. Every other error fails.
 That finding belongs in an upstream client fix rather than a server-side
 nonstandard response.
 
 TAP management dates, usability reasons and redaction follow the [Microsoft Graph resource contract](https://learn.microsoft.com/en-us/graph/api/resources/temporaryaccesspassauthenticationmethod?view=graph-rest-1.0).
 
 
-Client defects are filed and remain unsuppressed: [group collection decoding
-#2077](https://github.com/himmelblau-idm/himmelblau/issues/2077) and [non-broker
-compilation #2078](https://github.com/himmelblau-idm/himmelblau/issues/2078).
-The known-issues registry does not convert them into passing tests.
+Both [group collection decoding #2077](https://github.com/himmelblau-idm/himmelblau/issues/2077)
+and [non-broker compilation #2078](https://github.com/himmelblau-idm/himmelblau/issues/2078)
+remain open upstream. At the maintainer's request, CI uses narrowly scoped
+workarounds: accept only the known helper decoding error after independent Graph
+response validation, and build the real suite with broker enabled. Unexpected
+errors still fail; a fixed helper's successful response is accepted normally.
+The known-issues registry records the workarounds explicitly.
+
+### Why #2077 does not break Himmelblau's normal group memberships
+
+Checked Himmelblau main at `1644640b0407c1700977d313c9d081d6fdd664c1`:
+there are no calls to `Graph::request_group` anywhere in that application.
+[`user_token_from_unix_user_token`](https://github.com/himmelblau-idm/himmelblau/blob/1644640b0407c1700977d313c9d081d6fdd664c1/src/common/src/idprovider/himmelblau.rs#L4490)
+calls `request_user_groups_by_user_id`, which reads `/users/{id}/memberOf` via
+libhimmelblau's `fetch_all_pages` and correctly decodes `GraphPage<DirectoryObject>`.
+The resolver stores those group tokens alongside the user. The provider's
+[`unix_group_get`](https://github.com/himmelblau-idm/himmelblau/blob/1644640b0407c1700977d313c9d081d6fdd664c1/src/common/src/idprovider/himmelblau.rs#L4049)
+returns `BadRequest` and relies on cached authentication memberships.
+Thus #2077 is a latent library API defect exposed by the expanded API inventory,
+not evidence that deployed Himmelblau group membership resolution is broken.
