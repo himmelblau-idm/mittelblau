@@ -5,7 +5,9 @@
 //! durable state and additional Entra protocols are TODO.
 
 use crate::crypto::*;
-use anyhow::{Context, Result, bail, ensure};
+#[cfg(test)]
+use anyhow::Context;
+use anyhow::{Result, ensure};
 use compact_jwt::crypto::JwsRs256Signer;
 use openssl::{
     asn1::Asn1Time,
@@ -34,12 +36,109 @@ use tiny_http::{Header, Response, Server, SslConfig, StatusCode};
 use url::{Url, form_urlencoded};
 
 const GRAPH: &str = "https://graph.microsoft.com";
+const GRAPH_AUDIENCES: &[&str] = &[GRAPH, "00000003-0000-0000-c000-000000000000"];
 const DRS_AUDIENCES: &[&str] = &[
     "01cb2876-7ebd-4aa4-9cc9-d28bd4d359a9",
     "urn:ms-drs:enterpriseregistration.windows.net",
     "https://enrollment.manage.microsoft.com",
     "https://enrollment.manage.microsoft.com/",
 ];
+/// Unauthenticated authorize sessions and challenge nonces are pruned by TTL.
+/// A cap stops a burst inside that window from growing memory without limit.
+const MAX_PENDING_ANONYMOUS: usize = 1024;
+
+/// Wire classification for protocol failures. HTTP status and OAuth/Graph error
+/// codes come from this enum, not from the text of the diagnostic message.
+#[derive(Clone, Copy, Debug)]
+enum Failure {
+    /// Missing bearer. 401, OAuth `invalid_request`.
+    BearerMissing,
+    /// Present but unacceptable bearer. 401, OAuth `invalid_grant`.
+    Unauthorized,
+    /// Bearer is valid for its audience but lacks the route permission.
+    /// Graph uses 403; other routes stay 401 so a permission failure is not a 200.
+    Forbidden,
+    InvalidScope,
+    InvalidClient,
+    InvalidRequest,
+    InvalidGrant,
+    /// Unknown host or unknown Graph route.
+    NotFound,
+    UnsupportedGrant,
+    UnsupportedEndpoint,
+}
+impl Failure {
+    fn status(self, graph: bool) -> u16 {
+        match self {
+            Self::BearerMissing | Self::Unauthorized => 401,
+            Self::Forbidden => {
+                if graph {
+                    403
+                } else {
+                    401
+                }
+            }
+            Self::NotFound | Self::UnsupportedEndpoint => 404,
+            Self::InvalidScope
+            | Self::InvalidClient
+            | Self::InvalidRequest
+            | Self::InvalidGrant
+            | Self::UnsupportedGrant => 400,
+        }
+    }
+    fn oauth_error(self) -> &'static str {
+        match self {
+            Self::InvalidScope => "invalid_scope",
+            Self::InvalidClient => "invalid_client",
+            Self::InvalidRequest | Self::BearerMissing => "invalid_request",
+            Self::UnsupportedGrant => "unsupported_grant_type",
+            _ => "invalid_grant",
+        }
+    }
+    fn graph_code(self) -> &'static str {
+        match self {
+            Self::BearerMissing | Self::Unauthorized => "InvalidAuthenticationToken",
+            Self::Forbidden => "Authorization_RequestDenied",
+            _ => "BadRequest",
+        }
+    }
+    fn unexpected(self) -> bool {
+        matches!(
+            self,
+            Self::NotFound | Self::UnsupportedEndpoint | Self::UnsupportedGrant
+        )
+    }
+}
+#[derive(Debug)]
+struct ProtocolError {
+    failure: Failure,
+    message: String,
+}
+impl std::fmt::Display for ProtocolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for ProtocolError {}
+fn reject(failure: Failure, message: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(ProtocolError {
+        failure,
+        message: message.into(),
+    })
+}
+fn protocol_failure(error: &anyhow::Error) -> Option<Failure> {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<ProtocolError>())
+        .map(|protocol| protocol.failure)
+}
+fn require(cond: bool, failure: Failure, message: &'static str) -> Result<()> {
+    if cond {
+        Ok(())
+    } else {
+        Err(reject(failure, message))
+    }
+}
 
 fn valid_pkce_challenge(value: &str) -> bool {
     let valid_bytes = value
@@ -60,12 +159,12 @@ pub(crate) fn now() -> Result<u64> {
 pub(crate) fn field<'a>(v: &'a Value, name: &str) -> Result<&'a str> {
     v.get(name)
         .and_then(Value::as_str)
-        .with_context(|| format!("missing {name}"))
+        .ok_or_else(|| reject(Failure::InvalidRequest, format!("missing {name}")))
 }
 pub(crate) fn parameter<'a>(v: &'a HashMap<String, String>, name: &str) -> Result<&'a str> {
     v.get(name)
         .map(String::as_str)
-        .with_context(|| format!("missing {name}"))
+        .ok_or_else(|| reject(Failure::InvalidRequest, format!("missing {name}")))
 }
 
 pub(crate) fn certificate(
@@ -217,6 +316,12 @@ struct Selection {
     challenge: Option<String>,
     challenge_method: Option<String>,
 }
+fn is_reserved_scope(scope: &str) -> bool {
+    matches!(
+        scope,
+        "openid" | "profile" | "email" | "offline_access" | "aza" | "ugs"
+    )
+}
 impl Selection {
     fn audience(&self) -> Result<String> {
         let mut audience = None;
@@ -228,15 +333,36 @@ impl Selection {
             let resource = scope
                 .rsplit_once('/')
                 .map_or(self.resource.as_str(), |(resource, _)| resource);
-            ensure!(
+            require(
                 audience
                     .as_ref()
                     .is_none_or(|selected: &String| selected == resource),
-                "mixed token audiences"
-            );
+                Failure::InvalidGrant,
+                "mixed token audiences",
+            )?;
             audience = Some(resource.to_string());
         }
         Ok(audience.unwrap_or_else(|| self.resource.clone()))
+    }
+    /// Fully qualified scopes choose an audience. Unqualified names use `resource`.
+    fn pins_audience(&self) -> bool {
+        self.scope.split_whitespace().any(|scope| {
+            !matches!(scope, "openid" | "profile" | "email" | "offline_access")
+                && scope.contains('/')
+        })
+    }
+    fn response_scope(&self, permissions: &[String]) -> String {
+        let mut parts: Vec<&str> = self
+            .scope
+            .split_whitespace()
+            .filter(|scope| is_reserved_scope(scope))
+            .collect();
+        for permission in permissions {
+            if !parts.contains(&permission.as_str()) {
+                parts.push(permission);
+            }
+        }
+        parts.join(" ")
     }
     fn from_query(query: &HashMap<String, String>) -> Result<Self> {
         Ok(Self {
@@ -421,7 +547,7 @@ impl EntraServer {
             .clients
             .iter()
             .find(|c| c.client_id == id)
-            .context("unregistered client")
+            .ok_or_else(|| reject(Failure::InvalidClient, "unregistered client"))
     }
     fn permissions(&self, selection: &Selection) -> Result<Vec<String>> {
         let client = self.client(&selection.client)?;
@@ -431,22 +557,22 @@ impl EntraServer {
             .iter()
             .find(|(resource, _)| resource_id(resource) == resource_id(&audience))
             .map(|(_, permissions)| permissions)
-            .context("unconsented resource")?;
+            .ok_or_else(|| reject(Failure::InvalidScope, "unconsented resource"))?;
         let mut requested = Vec::new();
-        for scope in selection.scope.split_whitespace().filter(|s| {
-            !matches!(
-                *s,
-                "openid" | "profile" | "email" | "offline_access" | "aza" | "ugs"
-            )
-        }) {
+        for scope in selection
+            .scope
+            .split_whitespace()
+            .filter(|scope| !is_reserved_scope(scope))
+        {
             let name = scope.rsplit_once('/').map_or(scope, |(_, name)| name);
             if name == ".default" {
                 requested.extend(allowed.iter().cloned());
             } else {
-                ensure!(
+                require(
                     allowed.iter().any(|value| value == name),
-                    "unconsented scope"
-                );
+                    Failure::InvalidScope,
+                    "unconsented scope",
+                )?;
                 requested.push(name.to_string());
             }
         }
@@ -458,71 +584,98 @@ impl EntraServer {
     }
     fn validate_authorization(&self, selection: &Selection) -> Result<()> {
         let client = self.client(&selection.client)?;
-        ensure!(
+        require(
             client.redirect_uris.contains(&selection.redirect),
-            "unregistered redirect URI"
-        );
+            Failure::InvalidGrant,
+            "unregistered redirect URI",
+        )?;
         self.permissions(selection)?;
         Ok(())
     }
     fn token(&mut self, selection: &Selection) -> Result<Value> {
         let login = format!("https://{}", self.config.hosts[0]);
         let permissions = self.permissions(selection)?;
-        let refresh = handle()?;
-        let expires = self.time()? + 3600;
-        self.refresh.insert(
-            refresh.clone(),
-            Grant {
-                selection: selection.clone(),
-                expires: self.time()? + 86400,
-            },
-        );
-        let access=self.jwt(&json!({"name":self.config.display_name,"oid":self.config.oid,"upn":self.config.user,"tid":self.config.tenant,
-            "amr":["ngcmfa"],"aud":selection.audience()?,"appid":selection.client,"scp":permissions.join(" "),
-            "iss":format!("{login}/{}/v2.0", self.config.tenant),"iat":self.time()?,"exp":self.time()?+3600}))?;
-        self.access.insert(
-            access.clone(),
-            Grant {
-                selection: selection.clone(),
-                expires,
-            },
-        );
+        let issued = self.time()?;
+        let audience = selection.audience()?;
+        // Sign both tokens before storing grants. A signing failure must not
+        // leave a refresh token that was never returned to the client.
+        let access = self.jwt(&json!({"name":self.config.display_name,"oid":self.config.oid,"upn":self.config.user,"tid":self.config.tenant,
+            "amr":["ngcmfa"],"aud":audience,"appid":selection.client,"scp":permissions.join(" "),
+            "iss":format!("{login}/{}/v2.0", self.config.tenant),"iat":issued,"exp":issued+3600}))?;
         let mut identity = self.identity(&selection.client)?;
         if let Some(nonce) = &selection.nonce {
             identity["nonce"] = json!(nonce);
         }
+        let id_token = self.jwt(&identity)?;
+        let client_info = url64(&serde_json::to_vec(
+            &json!({"uid":self.config.oid,"utid":self.config.tenant}),
+        )?);
+        let refresh = handle()?;
+        self.refresh.insert(
+            refresh.clone(),
+            Grant {
+                selection: selection.clone(),
+                expires: issued + 86400,
+            },
+        );
+        self.access.insert(
+            access.clone(),
+            Grant {
+                selection: selection.clone(),
+                expires: issued + 3600,
+            },
+        );
         Ok(
             json!({"token_type":"Bearer","expires_in":3600,"ext_expires_in":3600,
-            "scope":selection.scope,"access_token":access,"refresh_token":refresh,
-            "id_token":self.jwt(&identity)?, "client_info":url64(&serde_json::to_vec(&json!({"uid":self.config.oid,"utid":self.config.tenant}))?)}),
+            "scope":selection.response_scope(&permissions),"access_token":access,"refresh_token":refresh,
+            "id_token":id_token, "client_info":client_info}),
         )
     }
-    fn bearer(&self, request: &Request, audiences: &[&str], permission: &str) -> Result<()> {
+    fn bearer_grant<'a>(&'a self, request: &Request) -> Result<&'a Grant> {
         let value = request
             .headers
             .get("authorization")
-            .context("missing bearer")?;
-        let token = value.strip_prefix("Bearer ").context("missing bearer")?;
-        let grant = self.access.get(token).context("unissued bearer")?;
-        ensure!(grant.expires > self.time()?, "expired bearer");
-        ensure!(
+            .ok_or_else(|| reject(Failure::BearerMissing, "missing bearer"))?;
+        let token = value
+            .strip_prefix("Bearer ")
+            .ok_or_else(|| reject(Failure::BearerMissing, "missing bearer"))?;
+        let grant = self
+            .access
+            .get(token)
+            .ok_or_else(|| reject(Failure::Unauthorized, "unissued bearer"))?;
+        require(
+            grant.expires > self.time()?,
+            Failure::Unauthorized,
+            "expired bearer",
+        )?;
+        Ok(grant)
+    }
+    fn bearer(&self, request: &Request, audiences: &[&str], permission: &str) -> Result<()> {
+        let grant = self.bearer_grant(request)?;
+        require(
             audiences.contains(&grant.selection.audience()?.as_str()),
-            "wrong bearer audience"
-        );
-        ensure!(
+            Failure::Unauthorized,
+            "wrong bearer audience",
+        )?;
+        require(
             self.permissions(&grant.selection)?
                 .iter()
                 .any(|p| p == permission),
-            "insufficient bearer permission"
-        );
+            Failure::Forbidden,
+            "insufficient bearer permission",
+        )?;
         Ok(())
     }
     fn nonce(&mut self, value: &str) -> Result<()> {
         let expires = self
             .nonces
             .remove(value)
-            .context("unknown or reused nonce")?;
-        ensure!(expires > self.time()?, "expired nonce");
+            .ok_or_else(|| reject(Failure::InvalidGrant, "unknown or reused nonce"))?;
+        require(
+            expires > self.time()?,
+            Failure::InvalidGrant,
+            "expired nonce",
+        )?;
         Ok(())
     }
     pub(crate) fn proof(&self, compact: &str, expected: Proof<'_>) -> Result<Value> {
@@ -533,17 +686,24 @@ impl EntraServer {
                 let secret = self
                     .prts
                     .get(field(&payload, "refresh_token")?)
-                    .context("unknown PRT")?;
+                    .ok_or_else(|| reject(Failure::InvalidGrant, "unknown PRT"))?;
                 {
-                    ensure!(secret.expires > self.time()?, "expired PRT");
+                    require(
+                        secret.expires > self.time()?,
+                        Failure::InvalidGrant,
+                        "expired PRT",
+                    )?;
                     verify_session(compact, &secret.secret, &unb64(field(&header, "ctx")?)?)
                 }
             }
-            _ => bail!("unsupported proof algorithm"),
+            _ => Err(reject(Failure::InvalidGrant, "unsupported proof algorithm")),
         }
     }
     fn prt(&mut self) -> Result<Value> {
-        let transport = self.transport.as_ref().context("missing transport key")?;
+        let transport = self
+            .transport
+            .as_ref()
+            .ok_or_else(|| reject(Failure::InvalidRequest, "missing transport key"))?;
         let secret = random::<32>()?.to_vec();
         let handle = handle()?;
         let wrapped = session_jwe(&secret, transport)?;
@@ -583,30 +743,23 @@ impl EntraServer {
         match self.dispatch_inner(request) {
             Ok(reply) => Ok(reply),
             Err(error) => {
-                // Our errors contain static descriptions/field names, not
-                // credentials or complete request bodies.
-                eprintln!("Entra request rejected: {error}");
-                let message = error.to_string();
-                let unknown = message.starts_with("TODO: unsupported Entra endpoint")
-                    || message == "unknown host";
+                // Diagnostics stay on the server. Responses use Failure, so
+                // rewording a message cannot change the status or OAuth code.
+                // Library errors that are not protocol failures stay 400.
+                eprintln!("Entra request rejected: {error:#}");
+                let failure = protocol_failure(&error);
                 let path = request.target.split('?').next().unwrap_or("");
-                if unknown || message.starts_with("TODO:") {
+                if failure.is_some_and(Failure::unexpected) {
                     self.event("unexpected_request")?;
                 }
                 let graph = path.starts_with("/v1.0/");
-                let bearer_error = message.contains("bearer");
                 if graph {
-                    let status = if message == "insufficient bearer permission" {
-                        403
-                    } else if bearer_error {
-                        401
-                    } else if message.starts_with("TODO:") {
-                        404
-                    } else {
-                        400
-                    };
+                    let status = failure.map(|kind| kind.status(true)).unwrap_or(400);
+                    let code = failure
+                        .map(|kind| kind.graph_code())
+                        .unwrap_or("BadRequest");
                     let mut reply = Reply::json(json!({"error": {
-                        "code": if status == 401 { "InvalidAuthenticationToken" } else if status == 403 { "Authorization_RequestDenied" } else { "BadRequest" },
+                        "code": code,
                         "message": "Request rejected"
                     }}))?;
                     reply.status = status;
@@ -618,28 +771,14 @@ impl EntraServer {
                     return Ok(reply);
                 }
                 let mut reply = Reply::rejected(90014)?;
-                reply.status = if unknown {
-                    404
-                } else if bearer_error {
-                    401
-                } else {
-                    400
-                };
-                let code = if message == "TODO: unsupported grant" {
-                    "unsupported_grant_type"
-                } else if message.starts_with("unconsented ") {
-                    "invalid_scope"
-                } else if message == "unregistered client" {
-                    "invalid_client"
-                } else if message.starts_with("missing ") {
-                    "invalid_request"
-                } else {
-                    "invalid_grant"
-                };
+                reply.status = failure.map(|kind| kind.status(false)).unwrap_or(400);
+                let code = failure
+                    .map(|kind| kind.oauth_error())
+                    .unwrap_or("invalid_grant");
                 let mut body: Value = serde_json::from_slice(&reply.body)?;
                 body["error"] = json!(code);
                 reply.body = serde_json::to_vec(&body)?;
-                if bearer_error {
+                if reply.status == 401 {
                     reply
                         .headers
                         .push(("WWW-Authenticate".into(), "Bearer".into()));
@@ -673,20 +812,22 @@ impl EntraServer {
             .split(':')
             .next()
             .unwrap_or("");
-        ensure!(
+        require(
             self.config.hosts.iter().any(|value| value == host),
-            "unknown host"
-        );
+            Failure::NotFound,
+            "unknown host",
+        )?;
         let login = format!("https://{}", self.config.hosts[0]);
         let drs = format!("https://{}", self.config.hosts[1]);
         let graph_url = format!("https://{}", self.config.hosts[2]);
         match (request.method.as_str(), path) {
             ("GET", "/") => Reply::json(json!({})),
             ("GET", "/odc/v2.1/federationProvider") => {
-                ensure!(
+                require(
                     parameter(&query, "domain")? == self.config.domain,
-                    "unknown domain"
-                );
+                    Failure::InvalidGrant,
+                    "unknown domain",
+                )?;
                 self.event("discovery")?;
                 Reply::json(
                     json!({"tenantId":self.config.tenant,"authority_host":self.config.hosts[0],"graph":graph_url}),
@@ -702,23 +843,32 @@ impl EntraServer {
             ("GET", p) if p.to_lowercase().ends_with("/authorize") => {
                 let selection = Selection::from_query(&query)?;
                 self.validate_authorization(&selection)?;
-                ensure!(
+                require(
                     selection
                         .challenge_method
                         .as_deref()
                         .is_none_or(|v| v == "S256"),
-                    "unsupported PKCE method"
-                );
-                ensure!(
+                    Failure::InvalidGrant,
+                    "unsupported PKCE method",
+                )?;
+                require(
                     selection.challenge.is_none()
                         || selection.challenge_method.as_deref() == Some("S256"),
-                    "S256 PKCE required"
-                );
+                    Failure::InvalidGrant,
+                    "S256 PKCE required",
+                )?;
                 if let Some(challenge) = &selection.challenge {
-                    ensure!(valid_pkce_challenge(challenge), "invalid S256 challenge");
+                    require(
+                        valid_pkce_challenge(challenge),
+                        Failure::InvalidGrant,
+                        "invalid S256 challenge",
+                    )?;
                 } else {
-                    let no_method = selection.challenge_method.is_none();
-                    ensure!(no_method, "PKCE method requires a challenge");
+                    require(
+                        selection.challenge_method.is_none(),
+                        Failure::InvalidGrant,
+                        "PKCE method requires a challenge",
+                    )?;
                 }
                 if let Some(proof) = request.headers.get("x-ms-refreshtokencredential") {
                     let payload = self.proof(proof, Proof::Session)?;
@@ -728,11 +878,18 @@ impl EntraServer {
                     if let Some(proof) = request.headers.get("x-ms-devicecredential") {
                         self.proof(
                             proof,
-                            Proof::Rsa(self.device.as_ref().context("unregistered device")?),
+                            Proof::Rsa(self.device.as_ref().ok_or_else(|| {
+                                reject(Failure::InvalidGrant, "unregistered device")
+                            })?),
                         )?;
                     }
                     return Ok(Reply::redirect(self.code(selection)?));
                 }
+                require(
+                    self.sessions.len() < MAX_PENDING_ANONYMOUS,
+                    Failure::InvalidGrant,
+                    "too many login sessions",
+                )?;
                 let session = handle()?;
                 let flow = handle()?;
                 let context = handle()?;
@@ -761,18 +918,20 @@ impl EntraServer {
                 let session = self
                     .sessions
                     .remove(parameter(&form, "hpgrequestid")?)
-                    .context("unknown login session")?;
-                ensure!(
+                    .ok_or_else(|| reject(Failure::InvalidGrant, "unknown login session"))?;
+                require(
                     parameter(&form, "flowToken")? == session.flow
                         && parameter(&form, "ctx")? == session.context
                         && parameter(&form, "canary")? == session.canary,
-                    "login state mismatch"
-                );
-                ensure!(
+                    Failure::InvalidGrant,
+                    "login state mismatch",
+                )?;
+                require(
                     parameter(&form, "login")?.eq_ignore_ascii_case(&self.config.user)
                         && parameter(&form, "loginfmt")?.eq_ignore_ascii_case(&self.config.user),
-                    "unknown user"
-                );
+                    Failure::InvalidGrant,
+                    "unknown user",
+                )?;
                 if parameter(&form, "accesspass")? != self.config.tap {
                     self.event("tap_rejected")?;
                     let mut url = Url::parse(&session.selection.redirect)?;
@@ -792,7 +951,7 @@ impl EntraServer {
                 self.bearer(request, DRS_AUDIENCES, "user_impersonation")?;
                 let csr = X509Req::from_der(&unb64(field(&data["CertificateRequest"], "Data")?)?)?;
                 let public = csr.public_key()?;
-                ensure!(csr.verify(&public)?, "invalid CSR");
+                require(csr.verify(&public)?, Failure::InvalidGrant, "invalid CSR")?;
                 self.transport = Some(rsa_blob(field(&data, "TransportKey")?)?);
                 let cert = certificate(
                     &public,
@@ -815,17 +974,28 @@ impl EntraServer {
             ("GET", p) if p.starts_with("/v1.0/") => {
                 let decoded = percent_encoding::percent_decode_str(p).decode_utf8()?;
                 let parts: Vec<_> = decoded.split('/').collect();
-                let (principal, groups) = match parts.as_slice() {
-                    ["", "v1.0", "me"] => (None, false),
-                    ["", "v1.0", "me", "memberOf"] => (None, true),
-                    ["", "v1.0", "users", principal] => (Some(*principal), false),
-                    ["", "v1.0", "users", principal, "memberOf"] => (Some(*principal), true),
+                let route = match parts.as_slice() {
+                    ["", "v1.0", "me"] => Some((None, false)),
+                    ["", "v1.0", "me", "memberOf"] => Some((None, true)),
+                    ["", "v1.0", "users", principal] => Some((Some(*principal), false)),
+                    ["", "v1.0", "users", principal, "memberOf"] => Some((Some(*principal), true)),
                     // TODO: implement the remaining Graph routes and properties.
-                    _ => bail!("TODO: unsupported Graph route"),
+                    _ => None,
+                };
+                let Some((principal, groups)) = route else {
+                    // Authenticate before answering 404 so a missing token is
+                    // not reported as an unknown route.
+                    let grant = self.bearer_grant(request)?;
+                    require(
+                        GRAPH_AUDIENCES.contains(&grant.selection.audience()?.as_str()),
+                        Failure::Unauthorized,
+                        "wrong bearer audience",
+                    )?;
+                    return Err(reject(Failure::NotFound, "TODO: unsupported Graph route"));
                 };
                 self.bearer(
                     request,
-                    &[GRAPH, "00000003-0000-0000-c000-000000000000"],
+                    GRAPH_AUDIENCES,
                     if groups {
                         "GroupMember.Read.All"
                     } else {
@@ -850,7 +1020,11 @@ impl EntraServer {
                         .map(|v| v.parse::<usize>())
                         .transpose()?
                         .unwrap_or(0);
-                    ensure!(start <= memberships.len(), "invalid page cursor");
+                    require(
+                        start <= memberships.len(),
+                        Failure::InvalidGrant,
+                        "invalid page cursor",
+                    )?;
                     let end = start
                         .saturating_add(self.config.group_page_size)
                         .min(memberships.len());
@@ -877,14 +1051,22 @@ impl EntraServer {
                 }
             }
             // TODO: implement the remaining Entra endpoints.
-            _ => bail!("TODO: unsupported Entra endpoint"),
+            _ => Err(reject(
+                Failure::UnsupportedEndpoint,
+                "TODO: unsupported Entra endpoint",
+            )),
         }
     }
     fn token_request(&mut self, form: &HashMap<String, String>) -> Result<Reply> {
         let login = format!("https://{}", self.config.hosts[0]);
-        self.expire()?;
+        // `dispatch_inner` already dropped expired artifacts.
         let grant = parameter(form, "grant_type")?;
         if grant == "srv_challenge" {
+            require(
+                self.nonces.len() < MAX_PENDING_ANONYMOUS,
+                Failure::InvalidGrant,
+                "too many challenges",
+            )?;
             let nonce = handle()?;
             self.nonces.insert(nonce.clone(), self.time()? + 300);
             return Reply::json(json!({"Nonce":nonce}));
@@ -894,23 +1076,30 @@ impl EntraServer {
                 let selection = self
                     .codes
                     .remove(parameter(form, "code")?)
-                    .context("unknown or reused code")?
+                    .ok_or_else(|| reject(Failure::InvalidGrant, "unknown or reused code"))?
                     .selection;
-                ensure!(
+                require(
                     parameter(form, "client_id")? == selection.client,
-                    "code client mismatch"
-                );
-                ensure!(
+                    Failure::InvalidGrant,
+                    "code client mismatch",
+                )?;
+                require(
                     parameter(form, "redirect_uri")? == selection.redirect,
-                    "code redirect mismatch"
-                );
+                    Failure::InvalidGrant,
+                    "code redirect mismatch",
+                )?;
                 if let Some(challenge) = &selection.challenge {
                     let verifier = parameter(form, "code_verifier")?;
-                    ensure!(valid_pkce_verifier(verifier), "invalid PKCE verifier");
-                    ensure!(
+                    require(
+                        valid_pkce_verifier(verifier),
+                        Failure::InvalidGrant,
+                        "invalid PKCE verifier",
+                    )?;
+                    require(
                         url64(&openssl::sha::sha256(verifier.as_bytes())) == *challenge,
-                        "PKCE verification failed"
-                    );
+                        Failure::InvalidGrant,
+                        "PKCE verification failed",
+                    )?;
                 }
                 Reply::json(self.token(&selection)?)
             }
@@ -918,24 +1107,16 @@ impl EntraServer {
                 let original = self
                     .refresh
                     .get(parameter(form, "refresh_token")?)
-                    .context("unknown refresh token")?;
+                    .ok_or_else(|| reject(Failure::InvalidGrant, "unknown refresh token"))?
+                    .selection
+                    .clone();
                 let client = parameter(form, "client_id")?;
-                ensure!(
-                    !client.is_empty() && client == original.selection.client,
-                    "refresh client mismatch"
-                );
-                let selection = Selection {
-                    resource: form
-                        .get("resource")
-                        .cloned()
-                        .unwrap_or_else(|| original.selection.resource.clone()),
-                    scope: form
-                        .get("scope")
-                        .cloned()
-                        .unwrap_or_else(|| original.selection.scope.clone()),
-                    client: client.to_string(),
-                    ..Default::default()
-                };
+                require(
+                    !client.is_empty() && client == original.client,
+                    Failure::InvalidGrant,
+                    "refresh client mismatch",
+                )?;
+                let selection = refreshed_selection(&original, form, client)?;
                 Reply::json(self.token(&selection)?)
             }
             "urn:ietf:params:oauth:grant-type:jwt-bearer" => {
@@ -943,52 +1124,62 @@ impl EntraServer {
                 let key = if v3 {
                     Proof::Session
                 } else {
-                    Proof::Rsa(self.device.as_ref().context("unregistered device")?)
+                    Proof::Rsa(
+                        self.device
+                            .as_ref()
+                            .ok_or_else(|| reject(Failure::InvalidGrant, "unregistered device"))?,
+                    )
                 };
                 let payload = self.proof(parameter(form, "request")?, key)?;
                 self.nonce(field(&payload, "request_nonce")?)?;
                 if let Some(assertion) = payload.get("assertion").and_then(Value::as_str) {
                     let assertion = self.proof(
                         assertion,
-                        Proof::Rsa(self.hello.as_ref().context("unregistered Hello key")?),
+                        Proof::Rsa(self.hello.as_ref().ok_or_else(|| {
+                            reject(Failure::InvalidGrant, "unregistered Hello key")
+                        })?),
                     )?;
-                    ensure!(
+                    require(
                         field(&assertion, "iss")?.eq_ignore_ascii_case(&self.config.user),
-                        "Hello identity mismatch"
-                    );
-                    ensure!(
+                        Failure::InvalidGrant,
+                        "Hello identity mismatch",
+                    )?;
+                    require(
                         field(&assertion, "aud")? == "common"
                             && assertion["exp"]
                                 .as_u64()
                                 .is_some_and(|exp| self.time().is_ok_and(|time| exp > time)),
-                        "expired Hello assertion"
-                    );
+                        Failure::InvalidGrant,
+                        "expired Hello assertion",
+                    )?;
                     self.nonce(field(&assertion, "request_nonce")?)?;
                     self.event("hello_authenticated")?;
                     return Reply::json(self.prt()?);
                 }
                 let refresh = field(&payload, "refresh_token")?;
                 if form.get("prt_protocol_version").map(String::as_str) == Some("3.0") {
-                    ensure!(
+                    require(
                         field(&payload, "aud")?
                             == format!("{login}/{}/oauth2/v2.0/token", self.config.tenant)
                             && field(&payload, "iss")? == "29d9ed98-a469-4536-ade2-f981bc1d605e"
                             && field(&payload, "grant_type")? == "refresh_token",
-                        "invalid PRT v3 audience, issuer or grant"
-                    );
-                    ensure!(
+                        Failure::InvalidGrant,
+                        "invalid PRT v3 audience, issuer or grant",
+                    )?;
+                    require(
                         payload["exp"]
                             .as_u64()
                             .is_some_and(|exp| self.time().is_ok_and(|time| exp > time))
                             && payload["nbf"]
                                 .as_u64()
                                 .is_some_and(|nbf| self.time().is_ok_and(|time| nbf <= time + 300)),
-                        "expired or premature PRT v3 proof"
-                    );
+                        Failure::InvalidGrant,
+                        "expired or premature PRT v3 proof",
+                    )?;
                     let secret = self
                         .prts
                         .get(refresh)
-                        .context("unknown PRT")?
+                        .ok_or_else(|| reject(Failure::InvalidGrant, "unknown PRT"))?
                         .secret
                         .clone();
                     let selection = Selection {
@@ -1012,26 +1203,98 @@ impl EntraServer {
                 let original = self
                     .refresh
                     .get(refresh)
-                    .context("unknown enrollment refresh token")?;
+                    .ok_or_else(|| {
+                        reject(Failure::InvalidGrant, "unknown enrollment refresh token")
+                    })?
+                    .selection
+                    .clone();
                 let client = field(&payload, "client_id")?;
-                ensure!(
-                    client == original.selection.client,
-                    "enrollment refresh client mismatch"
-                );
-                ensure!(
+                require(
+                    client == original.client,
+                    Failure::InvalidGrant,
+                    "enrollment refresh client mismatch",
+                )?;
+                require(
                     self.client(client)?.allow_prt,
-                    "client cannot bootstrap a PRT"
-                );
-                ensure!(
-                    resource_id(&original.selection.audience()?) == DRS_AUDIENCES[0],
-                    "enrollment refresh requires a DRS grant"
-                );
+                    Failure::InvalidGrant,
+                    "client cannot bootstrap a PRT",
+                )?;
+                require(
+                    resource_id(&original.audience()?) == DRS_AUDIENCES[0],
+                    Failure::InvalidGrant,
+                    "enrollment refresh requires a DRS grant",
+                )?;
                 Reply::json(self.prt()?)
             }
             // TODO: implement the remaining OAuth/Entra grant types.
-            _ => bail!("TODO: unsupported grant"),
+            _ => Err(reject(Failure::UnsupportedGrant, "TODO: unsupported grant")),
         }
     }
+}
+
+/// Build the selection for a refresh.
+///
+/// Omitting both `scope` and `resource` keeps the original grant. A new scope
+/// replaces the original scope. A new resource without a scope keeps the
+/// original scope when it already targets that resource, and otherwise drops
+/// the qualified scope so the audience and consent follow the new resource.
+/// Supplying both rejects a qualified scope whose audience is a different resource.
+fn refreshed_selection(
+    original: &Selection,
+    form: &HashMap<String, String>,
+    client: &str,
+) -> Result<Selection> {
+    let resource = form.get("resource");
+    let scope = form.get("scope");
+    let selection = match (resource, scope) {
+        (None, None) => Selection {
+            resource: original.resource.clone(),
+            scope: original.scope.clone(),
+            client: client.to_string(),
+            ..Default::default()
+        },
+        (None, Some(scope)) => Selection {
+            resource: original.resource.clone(),
+            scope: scope.clone(),
+            client: client.to_string(),
+            ..Default::default()
+        },
+        (Some(resource), None) => {
+            let pinned = if original.pins_audience() {
+                original.audience()?
+            } else {
+                original.resource.clone()
+            };
+            let scope = if resource_id(&pinned) == resource_id(resource) {
+                original.scope.clone()
+            } else {
+                String::new()
+            };
+            Selection {
+                resource: resource.clone(),
+                scope,
+                client: client.to_string(),
+                ..Default::default()
+            }
+        }
+        (Some(resource), Some(scope)) => {
+            let selection = Selection {
+                resource: resource.clone(),
+                scope: scope.clone(),
+                client: client.to_string(),
+                ..Default::default()
+            };
+            if selection.pins_audience() {
+                require(
+                    resource_id(&selection.audience()?) == resource_id(resource),
+                    Failure::InvalidGrant,
+                    "refresh resource does not match scope",
+                )?;
+            }
+            selection
+        }
+    };
+    Ok(selection)
 }
 
 /// Serve Entra-compatible HTTPS requests, bounded to one MiB per request.
@@ -1049,9 +1312,11 @@ pub fn serve(directory: &Path, port: u16, config: ServerConfig) -> Result<()> {
     Ok(())
 }
 
-// Read request bodies outside the state lock. A stalled/disconnected client
-// must not serialize all authentication traffic. Bound the number of workers
-// rather than spawning an unbounded thread for every request.
+// Read request bodies outside the state lock. One stalled client occupies one
+// worker, so the other workers still make progress. Four stalled bodies fill
+// the pool: tiny_http does not expose the accepted socket, so this transport
+// cannot set a read deadline without abandoning the bound. Disconnected
+// bodies fail that request and leave the listener running.
 fn serve_requests(server: std::sync::Arc<Server>, backend: EntraServer) {
     let backend = std::sync::Mutex::new(backend);
     std::thread::scope(|scope| {
@@ -1854,6 +2119,160 @@ mod tests {
         let (dir, mut server) = backend();
         server.event("current")?;
         assert!(!dir.path().join("events.json").exists());
+        Ok(())
+    }
+    fn oauth_error(reply: &Reply) -> String {
+        serde_json::from_slice::<Value>(&reply.body).unwrap()["error"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+    #[test]
+    fn protocol_failures_keep_their_status_when_messages_change_shape() -> Result<()> {
+        let (_dir, mut server) = backend();
+        let cases = [
+            ("GET", "/unsupported", 404, "invalid_grant"),
+            (
+                "GET",
+                "/common/oauth2/v2.0/authorize?redirect_uri=https://example.test/callback",
+                400,
+                "invalid_request",
+            ),
+            (
+                "GET",
+                "/common/oauth2/v2.0/authorize?client_id=unknown&redirect_uri=https://example.test/callback",
+                400,
+                "invalid_client",
+            ),
+            (
+                "GET",
+                "/common/oauth2/v2.0/authorize?client_id=ci&redirect_uri=https://example.test/callback&scope=Directory.ReadWrite.All",
+                400,
+                "invalid_scope",
+            ),
+        ];
+        for (method, target, status, error) in cases {
+            let reply = server.dispatch(&request(method, target, Value::Null))?;
+            assert_eq!(reply.status, status, "{target}");
+            assert_eq!(oauth_error(&reply), error, "{target}");
+        }
+        let password = server.dispatch(&form_request(
+            "/common/oauth2/token",
+            &[("grant_type", "password")],
+        ))?;
+        assert_eq!(password.status, 400);
+        assert_eq!(oauth_error(&password), "unsupported_grant_type");
+        let missing =
+            server.dispatch(&request("POST", "/EnrollmentServer/device/", Value::Null))?;
+        assert_eq!(missing.status, 401);
+        assert_eq!(oauth_error(&missing), "invalid_request");
+        assert!(
+            missing
+                .headers
+                .iter()
+                .any(|(name, value)| name == "WWW-Authenticate" && value == "Bearer")
+        );
+        let token = server.token(&Selection {
+            client: "ci".into(),
+            resource: GRAPH.into(),
+            ..Default::default()
+        })?;
+        let mut bad_graph = request("GET", "/v1.0/applications", Value::Null);
+        assert_eq!(server.dispatch(&bad_graph)?.status, 401);
+        bad_graph.headers.insert(
+            "authorization".into(),
+            format!("Bearer {}", field(&token, "access_token")?),
+        );
+        let unknown = server.dispatch(&bad_graph)?;
+        assert_eq!(unknown.status, 404);
+        let graph_body: Value = serde_json::from_slice(&unknown.body)?;
+        assert_eq!(graph_body["error"]["code"], "BadRequest");
+        Ok(())
+    }
+    #[test]
+    fn refresh_resource_override_follows_consent_instead_of_the_old_scope() -> Result<()> {
+        let (_dir, mut server) = backend();
+        let token = server.token(&Selection {
+            client: "ci".into(),
+            resource: GRAPH.into(),
+            scope: "openid https://graph.microsoft.com/User.Read".into(),
+            ..Default::default()
+        })?;
+        assert_eq!(token["scope"], "openid User.Read");
+        let refresh = field(&token, "refresh_token")?;
+        let switched = server.dispatch(&form_request(
+            "/common/oauth2/token",
+            &[
+                ("grant_type", "refresh_token"),
+                ("client_id", "ci"),
+                ("refresh_token", refresh),
+                ("resource", "01cb2876-7ebd-4aa4-9cc9-d28bd4d359a9"),
+            ],
+        ))?;
+        assert_eq!(switched.status, 200);
+        let switched: Value = serde_json::from_slice(&switched.body)?;
+        let (_, claims) = inspect_jwt(field(&switched, "access_token")?)?;
+        assert_eq!(claims["aud"], DRS_AUDIENCES[0]);
+        assert_eq!(claims["scp"], "user_impersonation");
+        assert_eq!(switched["scope"], "user_impersonation");
+        let conflict = server.dispatch(&form_request(
+            "/common/oauth2/token",
+            &[
+                ("grant_type", "refresh_token"),
+                ("client_id", "ci"),
+                ("refresh_token", refresh),
+                ("resource", "01cb2876-7ebd-4aa4-9cc9-d28bd4d359a9"),
+                ("scope", "https://graph.microsoft.com/User.Read"),
+            ],
+        ))?;
+        assert_eq!(conflict.status, 400);
+        assert_eq!(oauth_error(&conflict), "invalid_grant");
+        let kept = server.dispatch(&form_request(
+            "/common/oauth2/token",
+            &[
+                ("grant_type", "refresh_token"),
+                ("client_id", "ci"),
+                ("refresh_token", refresh),
+            ],
+        ))?;
+        assert_eq!(kept.status, 200);
+        let kept: Value = serde_json::from_slice(&kept.body)?;
+        let (_, claims) = inspect_jwt(field(&kept, "access_token")?)?;
+        assert_eq!(claims["aud"], GRAPH);
+        assert_eq!(claims["scp"], "User.Read");
+        Ok(())
+    }
+    #[test]
+    fn anonymous_sessions_and_challenges_are_capped() -> Result<()> {
+        let (_dir, mut server) = backend();
+        let expires = now()? + 300;
+        for index in 0..MAX_PENDING_ANONYMOUS {
+            server.sessions.insert(
+                format!("session-{index}"),
+                LoginSession {
+                    flow: "flow".into(),
+                    context: "context".into(),
+                    canary: "canary".into(),
+                    selection: Selection::default(),
+                    expires,
+                },
+            );
+            server.nonces.insert(format!("nonce-{index}"), expires);
+        }
+        let authorize = server.dispatch(&request(
+            "GET",
+            "/common/oauth2/authorize?client_id=ci&redirect_uri=https://example.test/callback",
+            Value::Null,
+        ))?;
+        assert_eq!(authorize.status, 400);
+        assert_eq!(oauth_error(&authorize), "invalid_grant");
+        assert_eq!(server.sessions.len(), MAX_PENDING_ANONYMOUS);
+        let challenge = server.dispatch(&form_request(
+            "/common/oauth2/token",
+            &[("grant_type", "srv_challenge")],
+        ))?;
+        assert_eq!(challenge.status, 400);
+        assert_eq!(server.nonces.len(), MAX_PENDING_ANONYMOUS);
         Ok(())
     }
 }
