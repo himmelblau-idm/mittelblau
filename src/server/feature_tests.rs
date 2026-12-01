@@ -1,0 +1,889 @@
+use super::authentication::*;
+use super::*;
+use crate::test_support::{HOSTS, USER, fixture, make_pki};
+use openssl::{
+    ec::{EcGroup, EcKey},
+    nid::Nid,
+    sign::Signer,
+};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
+
+fn backend() -> Result<(tempfile::TempDir, EntraServer, Arc<AtomicU64>)> {
+    let directory = tempfile::tempdir()?;
+    make_pki(directory.path())?;
+    let clock = Arc::new(AtomicU64::new(1_800_000_000));
+    let time = clock.clone();
+    let server = EntraServer::with_clock(directory.path(), fixture(), move || {
+        Ok(time.load(Ordering::SeqCst))
+    })?;
+    Ok((directory, server, clock))
+}
+fn request(method: &str, target: &str, data: Value) -> Request {
+    Request {
+        method: method.into(),
+        target: target.into(),
+        headers: HashMap::from([
+            ("host".into(), HOSTS[0].into()),
+            ("content-type".into(), "application/json".into()),
+        ]),
+        body: serde_json::to_vec(&data).unwrap(),
+    }
+}
+fn form(target: &str, values: &[(&str, &str)]) -> Request {
+    let mut r = request("POST", target, Value::Null);
+    r.headers.insert(
+        "content-type".into(),
+        "application/x-www-form-urlencoded".into(),
+    );
+    r.body = form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(values.iter().copied())
+        .finish()
+        .into_bytes();
+    r
+}
+fn json_reply(reply: Reply) -> Result<Value> {
+    ensure!(
+        reply.status == 200,
+        "unexpected HTTP {}: {}",
+        reply.status,
+        String::from_utf8_lossy(&reply.body)
+    );
+    Ok(serde_json::from_slice(&reply.body)?)
+}
+fn config(reply: Reply) -> Result<Value> {
+    ensure!(
+        reply.status == 200,
+        "config status {}: {}",
+        reply.status,
+        String::from_utf8_lossy(&reply.body)
+    );
+    let body = String::from_utf8(reply.body)?;
+    Ok(serde_json::from_str(
+        body.split_once("$Config=")
+            .context("missing config")?
+            .1
+            .split_once(";\n")
+            .context("missing terminator")?
+            .0,
+    )?)
+}
+fn authorize(server: &mut EntraServer) -> Result<Value> {
+    config(server.dispatch(&request("GET","/common/oauth2/authorize?client_id=ci&redirect_uri=https://example.test/callback&scope=openid%20https://graph.microsoft.com/User.Read",Value::Null))?)
+}
+fn password_login(server: &mut EntraServer) -> Result<Value> {
+    let page = authorize(server)?;
+    config(server.dispatch(&form(
+        "/common/login",
+        &[
+            ("login", USER),
+            ("passwd", "correct horse battery staple"),
+            ("ctx", field(&page, "sCtx")?),
+            ("flowToken", field(&page, "sFT")?),
+            ("canary", field(&page, "canary")?),
+            ("client_id", "ci"),
+        ],
+    ))?)
+}
+fn begin(server: &mut EntraServer, page: &Value, method: &str) -> Result<Value> {
+    let mut req = request(
+        "POST",
+        "/common/SAS/BeginAuth",
+        json!({"AuthMethodId":method,"Method":"BeginAuth","ctx":page["sCtx"],"flowToken":page["sFT"]}),
+    );
+    req.headers
+        .insert("canary".into(), field(page, "canary")?.into());
+    json_reply(server.dispatch(&req)?)
+}
+fn end(
+    server: &mut EntraServer,
+    page: &Value,
+    challenge: &Value,
+    method: &str,
+    code: &str,
+) -> Result<Value> {
+    let mut req = request(
+        "POST",
+        "/common/SAS/EndAuth",
+        json!({"AuthMethodId":method,"Method":"EndAuth","SessionId":challenge["SessionId"],"FlowToken":challenge["FlowToken"],"Ctx":challenge["Ctx"],"AdditionalAuthData":code}),
+    );
+    req.headers
+        .insert("canary".into(), field(page, "canary")?.into());
+    json_reply(server.dispatch(&req)?)
+}
+fn process(
+    server: &mut EntraServer,
+    page: &Value,
+    challenge: &Value,
+    method: &str,
+) -> Result<Reply> {
+    server.dispatch(&form(
+        "/common/SAS/ProcessAuth",
+        &[
+            ("login", USER),
+            ("request", field(challenge, "Ctx")?),
+            ("flowToken", field(challenge, "FlowToken")?),
+            ("canary", field(page, "canary")?),
+            ("mfaAuthMethod", method),
+        ],
+    ))
+}
+fn redeem(server: &mut EntraServer, reply: Reply) -> Result<Value> {
+    ensure!(
+        reply.status == 302,
+        "expected redirect, got {}: {}",
+        reply.status,
+        String::from_utf8_lossy(&reply.body)
+    );
+    let location = reply
+        .headers
+        .iter()
+        .find(|(k, _)| k == "Location")
+        .context("missing redirect")?;
+    let url = Url::parse(&location.1)?;
+    let query: HashMap<_, _> = url.query_pairs().into_owned().collect();
+    json_reply(server.dispatch(&form(
+        "/common/oauth2/token",
+        &[
+            ("grant_type", "authorization_code"),
+            ("client_id", "ci"),
+            ("redirect_uri", "https://example.test/callback"),
+            ("code", parameter(&query, "code")?),
+        ],
+    ))?)
+}
+fn policy() -> Result<AuthenticationPolicy> {
+    Ok(AuthenticationPolicy {
+        password: Some(Password::new("correct horse battery staple")?),
+        totp: Some(Totp::new(b"12345678901234567890")?),
+        legacy_tap: false,
+        require_mfa: true,
+        ..Default::default()
+    })
+}
+
+#[test]
+fn totp_matches_rfc6238_and_rejects_replayed_steps() -> Result<()> {
+    // Independently published RFC 6238 SHA-1 vectors, reduced to six digits.
+    for (time, code) in [
+        (59, "287082"),
+        (1_111_111_109, "081804"),
+        (1_111_111_111, "050471"),
+        (1_234_567_890, "005924"),
+        (2_000_000_000, "279037"),
+    ] {
+        let mut totp = Totp::new(b"12345678901234567890")?;
+        assert!(totp.verify(code, time)?);
+        assert!(!totp.verify(code, time)?);
+    }
+    Ok(())
+}
+#[test]
+fn sas_totp_wire_flow_preserves_assurance_and_requires_completed_proof() -> Result<()> {
+    let (_dir, mut server, _time) = backend()?;
+    server.set_authentication(policy()?)?;
+    let page = password_login(&mut server)?;
+    assert_eq!(page["pgid"], "ConvergedTFA");
+    let begun = begin(&mut server, &page, "PhoneAppOTP")?;
+    assert_eq!(begun["SessionId"], page["sessionId"]);
+    assert_ne!(begun["FlowToken"], page["sFT"]);
+    assert_eq!(
+        process(&mut server, &page, &begun, "PhoneAppOTP")?.status,
+        400
+    );
+    let wrong = end(&mut server, &page, &begun, "PhoneAppOTP", "bad")?;
+    assert_eq!(wrong["Success"], false);
+    // Independently compute the RFC HMAC/truncation value for the injected time.
+    let code = independent_totp(1_800_000_000)?;
+    let done = end(
+        &mut server,
+        &page,
+        &begun,
+        "PhoneAppOTP",
+        &format!(" {code} "),
+    )?;
+    assert_eq!(done["Success"], true);
+    let redirect = process(&mut server, &page, &done, "PhoneAppOTP")?;
+    let token = redeem(&mut server, redirect)?;
+    let (_, claims) = inspect_jwt(field(&token, "access_token")?)?;
+    assert_eq!(claims["amr"], json!(["pwd", "otp", "mfa"]));
+    let refresh = json_reply(server.dispatch(&form(
+        "/common/oauth2/token",
+        &[
+            ("grant_type", "refresh_token"),
+            ("client_id", "ci"),
+            ("refresh_token", field(&token, "refresh_token")?),
+        ],
+    ))?)?;
+    assert_eq!(
+        inspect_jwt(field(&refresh, "access_token")?)?.1["amr"],
+        claims["amr"]
+    );
+    assert_eq!(
+        process(&mut server, &page, &done, "PhoneAppOTP")?.status,
+        400
+    );
+    // A fresh challenge cannot reuse a TOTP already consumed by another login.
+    let page = password_login(&mut server)?;
+    let begun = begin(&mut server, &page, "PhoneAppOTP")?;
+    assert_eq!(
+        end(&mut server, &page, &begun, "PhoneAppOTP", &code)?["Success"],
+        false
+    );
+    Ok(())
+}
+fn independent_totp(time: u64) -> Result<String> {
+    let key = PKey::hmac(b"12345678901234567890")?;
+    let mut signer = Signer::new(MessageDigest::sha1(), &key)?;
+    let digest = signer.sign_oneshot_to_vec(&(time / 30).to_be_bytes())?;
+    let off = (digest[19] & 15) as usize;
+    Ok(format!(
+        "{:06}",
+        (u32::from_be_bytes(digest[off..off + 4].try_into()?) & 0x7fff_ffff) % 1_000_000
+    ))
+}
+#[derive(Default)]
+struct Delivery {
+    code: Mutex<String>,
+    status: AtomicU64,
+    sends: AtomicU64,
+}
+impl DeliveryProvider for Delivery {
+    fn send(&self, _user: &str, _method: &str, _transaction: &str, code: &str) -> Result<()> {
+        *self.code.lock().unwrap() = code.into();
+        self.sends.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+    fn poll(&self, _transaction: &str) -> Result<DeliveryStatus> {
+        Ok(match self.status.load(Ordering::SeqCst) {
+            1 => DeliveryStatus::Approved,
+            2 => DeliveryStatus::Denied,
+            _ => DeliveryStatus::Pending,
+        })
+    }
+}
+#[test]
+fn sms_telephony_alias_voice_poll_headers_and_terminal_denial() -> Result<()> {
+    let (_dir, mut server, time) = backend()?;
+    let mut policy = policy()?;
+    policy.totp = None;
+    policy.delivery_methods = vec![
+        DeliveryMethod {
+            id: "ConsolidatedTelephony".into(),
+            display: "***1234".into(),
+        },
+        DeliveryMethod {
+            id: "TwoWayVoiceOffice".into(),
+            display: "***4567".into(),
+        },
+    ];
+    server.set_authentication(policy)?;
+    let provider = Arc::new(Delivery::default());
+    server.set_delivery_provider(provider.clone());
+    let page = password_login(&mut server)?;
+    let begun = begin(&mut server, &page, "ConsolidatedTelephony")?;
+    let duplicate = begin(&mut server, &page, "ConsolidatedTelephony");
+    assert!(duplicate.is_err());
+    assert_eq!(provider.sends.load(Ordering::SeqCst), 1);
+    let done = end(
+        &mut server,
+        &page,
+        &begun,
+        "ConsolidatedTelephony",
+        &provider.code.lock().unwrap(),
+    )?;
+    assert_eq!(
+        process(&mut server, &page, &done, "ConsolidatedTelephony")?.status,
+        400
+    );
+    let redirect = process(&mut server, &page, &done, "OneWaySMS")?;
+    assert_eq!(redirect.status, 302);
+    for decision in [1, 2] {
+        let page = password_login(&mut server)?;
+        let begun = begin(&mut server, &page, "TwoWayVoiceOffice")?;
+        let mut req = request(
+            "GET",
+            "/common/SAS/EndAuth?authMethodId=TwoWayVoiceOffice&pollCount=1",
+            Value::Null,
+        );
+        for (header, key) in [
+            ("x-ms-sessionid", "SessionId"),
+            ("x-ms-flowtoken", "FlowToken"),
+            ("x-ms-ctx", "Ctx"),
+        ] {
+            req.headers
+                .insert(header.into(), field(&begun, key)?.into());
+        }
+        let pending = json_reply(server.dispatch(&req)?)?;
+        assert_eq!(pending["Retry"], true);
+        assert_eq!(pending["Success"], false);
+        time.fetch_add(5, Ordering::SeqCst);
+        provider.status.store(decision, Ordering::SeqCst);
+        let done = json_reply(server.dispatch(&req)?)?;
+        assert_eq!(done["Success"], decision == 1);
+        assert_eq!(done["Retry"], false);
+        if decision == 2 {
+            assert_eq!(
+                process(&mut server, &page, &done, "TwoWayVoiceOffice")?.status,
+                400
+            );
+        }
+        provider.status.store(0, Ordering::SeqCst);
+    }
+    Ok(())
+}
+#[test]
+fn otp_attempt_limit_and_expiration_do_not_advance_authentication() -> Result<()> {
+    let (_dir, mut server, time) = backend()?;
+    server.set_authentication(policy()?)?;
+    let page = password_login(&mut server)?;
+    let begun = begin(&mut server, &page, "PhoneAppOTP")?;
+    for _ in 0..5 {
+        assert_eq!(
+            end(&mut server, &page, &begun, "PhoneAppOTP", "bad")?["Success"],
+            false
+        );
+    }
+    assert!(
+        end(
+            &mut server,
+            &page,
+            &begun,
+            "PhoneAppOTP",
+            &independent_totp(time.load(Ordering::SeqCst))?
+        )
+        .is_err()
+    );
+    time.fetch_add(301, Ordering::SeqCst);
+    assert_eq!(
+        process(&mut server, &page, &begun, "PhoneAppOTP")?.status,
+        400
+    );
+    assert!(server.codes.is_empty());
+    Ok(())
+}
+#[test]
+fn tap_lifecycle_and_graph_management_require_permission() -> Result<()> {
+    let (_dir, mut server, time) = backend()?;
+    let clock = time.load(Ordering::SeqCst);
+    server.replace_tap(Some(TemporaryAccessPass::new(
+        "new-secret-pass",
+        clock + 10,
+        clock + 70,
+        true,
+    )?));
+    assert!(!server.tap_available()?);
+    time.fetch_add(10, Ordering::SeqCst);
+    assert!(server.verify_tap("new-secret-pass")?);
+    assert!(!server.verify_tap("new-secret-pass")?);
+    let token = server.token(&Selection {
+        client: "ci".into(),
+        resource: GRAPH.into(),
+        ..Default::default()
+    })?;
+    let mut req = request(
+        "GET",
+        "/v1.0/me/authentication/temporaryAccessPassMethods",
+        Value::Null,
+    );
+    req.headers.insert(
+        "authorization".into(),
+        format!("Bearer {}", field(&token, "access_token")?),
+    );
+    assert_eq!(server.dispatch(&req)?.status, 403);
+    server.config.clients[0]
+        .permissions
+        .get_mut(GRAPH)
+        .unwrap()
+        .push("UserAuthenticationMethod.ReadWrite.All".into());
+    let token = server.token(&Selection {
+        client: "ci".into(),
+        resource: GRAPH.into(),
+        scope: "UserAuthenticationMethod.ReadWrite.All".into(),
+        ..Default::default()
+    })?;
+    req.headers.insert(
+        "authorization".into(),
+        format!("Bearer {}", field(&token, "access_token")?),
+    );
+    req.method = "POST".into();
+    req.body = serde_json::to_vec(&json!({"lifetimeInMinutes":10,"isUsableOnce":true}))?;
+    let reply = server.dispatch(&req)?;
+    assert_eq!(reply.status, 201);
+    let created: Value = serde_json::from_slice(&reply.body)?;
+    assert_eq!(created["methodUsabilityReason"], "EnabledByPolicy");
+    assert!(created["startDateTime"].as_str().unwrap().ends_with('Z'));
+    req.method = "GET".into();
+    req.body.clear();
+    let listed = json_reply(server.dispatch(&req)?)?;
+    assert!(listed["value"][0]["temporaryAccessPass"].is_null());
+    let mut single = request(
+        "GET",
+        &format!("{}/{}", req.target, field(&created, "id")?),
+        Value::Null,
+    );
+    single
+        .headers
+        .insert("authorization".into(), req.headers["authorization"].clone());
+    let read = json_reply(server.dispatch(&single)?)?;
+    assert!(read["temporaryAccessPass"].is_null());
+    assert!(server.verify_tap(field(&created, "temporaryAccessPass")?)?);
+    req.method = "DELETE".into();
+    req.target.push('/');
+    req.target.push_str(field(&created, "id")?);
+    assert_eq!(server.dispatch(&req)?.status, 204);
+    assert!(!server.tap_available()?);
+    req.method = "POST".into();
+    req.target = "/v1.0/me/authentication/temporaryAccessPassMethods".into();
+    let starts =
+        time::OffsetDateTime::from_unix_timestamp((time.load(Ordering::SeqCst) + 60) as i64)?
+            .format(&time::format_description::well_known::Rfc3339)?;
+    req.body = serde_json::to_vec(&json!({"lifetimeInMinutes":10,"startDateTime":starts}))?;
+    let scheduled = server.dispatch(&req)?;
+    assert_eq!(scheduled.status, 201);
+    let scheduled: Value = serde_json::from_slice(&scheduled.body)?;
+    assert_eq!(scheduled["methodUsabilityReason"], "NotYetValid");
+    assert!(!server.tap_available()?);
+    time.fetch_add(60, Ordering::SeqCst);
+    assert!(server.verify_tap(field(&scheduled, "temporaryAccessPass")?)?);
+    Ok(())
+}
+#[test]
+fn real_webauthn_signatures_bind_origin_challenge_rp_flags_and_counter() -> Result<()> {
+    let (_dir, mut server, _time) = backend()?;
+    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1)?;
+    let private = PKey::from_ec_key(EcKey::generate(&group)?)?;
+    server.set_authentication(AuthenticationPolicy {
+        legacy_tap: false,
+        security_keys: vec![SecurityKey {
+            credential_id: url64(b"credential-1"),
+            public_key_der: private.public_key_to_der()?,
+            rp_id: HOSTS[0].into(),
+            origins: vec![format!("https://{}", HOSTS[0])],
+            user_handle: None,
+            sign_count: 0,
+            require_user_verification: true,
+        }],
+        ..Default::default()
+    })?;
+    for scenario in [
+        "wrong-origin",
+        "wrong-rp",
+        "no-up",
+        "no-uv",
+        "wrong-challenge",
+        "valid",
+        "stale-counter",
+    ] {
+        let page = authorize(&mut server)?;
+        let boot = config(server.dispatch(&form(
+            "/common/fido",
+            &[
+                ("flow", "mfa"),
+                ("allowedIdentities", "2"),
+                ("canary", field(&page, "sFT")?),
+                ("serverChallenge", field(&page, "sFT")?),
+                ("ctx", field(&page, "sCtx")?),
+                ("loginCanary", field(&page, "canary")?),
+            ],
+        ))?)?;
+        let challenge = if scenario == "wrong-challenge" {
+            "bad".into()
+        } else {
+            url64(field(&boot, "sFidoChallenge")?.as_bytes())
+        };
+        let origin = if scenario == "wrong-origin" {
+            "https://attacker.example".into()
+        } else {
+            format!("https://{}", HOSTS[0])
+        };
+        let client = serde_json::to_vec(
+            &json!({"type":"webauthn.get","challenge":challenge,"origin":origin,"crossOrigin":false}),
+        )?;
+        let rp = if scenario == "wrong-rp" {
+            "attacker.example"
+        } else {
+            HOSTS[0]
+        };
+        let mut auth = openssl::sha::sha256(rp.as_bytes()).to_vec();
+        auth.push(match scenario {
+            "no-up" => 4,
+            "no-uv" => 1,
+            _ => 5,
+        });
+        auth.extend(1u32.to_be_bytes());
+        let mut signer = Signer::new(MessageDigest::sha256(), &private)?;
+        signer.update(&auth)?;
+        signer.update(&openssl::sha::sha256(&client))?;
+        let assertion=json!({"id":url64(b"credential-1"),"clientDataJSON":url64(&client),"authenticatorData":url64(&auth),"signature":url64(&signer.sign_to_vec()?)}).to_string();
+        let reply = server.dispatch(&form(
+            "/common/login",
+            &[
+                ("type", "23"),
+                ("ps", "23"),
+                ("assertion", &assertion),
+                ("hpgrequestid", field(&boot, "sessionId")?),
+                ("lmcCanary", field(&boot, "sCrossDomainCanary")?),
+                ("flowToken", field(&page, "sFT")?),
+                ("ctx", field(&page, "sCtx")?),
+                ("canary", field(&page, "canary")?),
+            ],
+        ))?;
+        assert_eq!(
+            reply.status,
+            if scenario == "valid" { 302 } else { 400 },
+            "{scenario}"
+        );
+        if scenario == "valid" {
+            let token = redeem(&mut server, reply)?;
+            assert_eq!(
+                inspect_jwt(field(&token, "access_token")?)?.1["amr"],
+                json!(["fido", "mfa"])
+            );
+        }
+        // Negative assertions have independent sessions. Reset account cooldown
+        // via injected time after five expected failures.
+        if scenario == "wrong-challenge" {
+            _time.fetch_add(301, Ordering::SeqCst);
+        }
+    }
+    Ok(())
+}
+#[test]
+fn encrypted_snapshot_restores_keys_grants_counters_and_rejects_wrong_key_or_config() -> Result<()>
+{
+    let (dir, mut server, _time) = backend()?;
+    server.set_authentication(policy()?)?;
+    let path = dir.path().join("state.bin");
+    let key = [42; 32];
+    server.enable_persistence(&path, key)?;
+    let before = json_reply(server.dispatch(&request(
+        "GET",
+        "/common/discovery/v2.0/keys",
+        Value::Null,
+    ))?)?;
+    let page = password_login(&mut server)?;
+    let begun = begin(&mut server, &page, "PhoneAppOTP")?;
+    let done = end(
+        &mut server,
+        &page,
+        &begun,
+        "PhoneAppOTP",
+        &independent_totp(1_800_000_000)?,
+    )?;
+    let mut restored = EntraServer::with_clock(dir.path(), fixture(), || Ok(1_800_000_000))?;
+    restored.enable_persistence(&path, key)?;
+    assert_eq!(
+        before,
+        json_reply(restored.dispatch(&request(
+            "GET",
+            "/common/discovery/v2.0/keys",
+            Value::Null
+        ))?)?
+    );
+    let redirect = process(&mut restored, &page, &done, "PhoneAppOTP")?;
+    assert_eq!(redirect.status, 302);
+    restored.rotate_signing_key()?;
+    let keys = json_reply(restored.dispatch(&request(
+        "GET",
+        "/common/discovery/v2.0/keys",
+        Value::Null,
+    ))?)?;
+    assert_eq!(keys["keys"].as_array().unwrap().len(), 2);
+    let bytes = fs::read(&path)?;
+    assert!(!String::from_utf8_lossy(&bytes).contains("secret"));
+    let mut wrong = EntraServer::new(dir.path(), fixture())?;
+    assert!(wrong.enable_persistence(&path, [43; 32]).is_err());
+    let mut other = fixture();
+    other.oid = "another-principal".into();
+    let mut wrong = EntraServer::new(dir.path(), other)?;
+    assert!(wrong.enable_persistence(&path, key).is_err());
+    let mut damaged = bytes;
+    let last = damaged.len() - 1;
+    damaged[last] ^= 1;
+    fs::write(&path, damaged)?;
+    let mut wrong = EntraServer::new(dir.path(), fixture())?;
+    assert!(wrong.enable_persistence(&path, key).is_err());
+    Ok(())
+}
+#[test]
+fn device_code_pending_slowdown_binding_approval_denial_expiry_and_replay() -> Result<()> {
+    let (_dir, mut server, time) = backend()?;
+    let user = server.token(&Selection {
+        client: "ci".into(),
+        resource: GRAPH.into(),
+        amr: vec!["pwd".into()],
+        ..Default::default()
+    })?;
+    let start = json_reply(server.dispatch(&form(
+        "/common/oauth2/v2.0/devicecode",
+        &[
+            ("client_id", "ci"),
+            ("scope", "https://graph.microsoft.com/User.Read"),
+        ],
+    ))?)?;
+    let poll = |client: &str| {
+        form(
+            "/common/oauth2/v2.0/token",
+            &[
+                ("client_id", client),
+                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+                ("device_code", start["device_code"].as_str().unwrap()),
+            ],
+        )
+    };
+    assert_eq!(server.dispatch(&poll("client"))?.status, 400);
+    let pending: Value = serde_json::from_slice(&server.dispatch(&poll("ci"))?.body)?;
+    assert_eq!(pending["error"], "authorization_pending");
+    let fast: Value = serde_json::from_slice(&server.dispatch(&poll("ci"))?.body)?;
+    assert_eq!(fast["error"], "slow_down");
+    assert!(
+        server
+            .decide_device_authorization(field(&start, "user_code")?, "unissued", true)
+            .is_err()
+    );
+    server.decide_device_authorization(
+        field(&start, "user_code")?,
+        field(&user, "access_token")?,
+        true,
+    )?;
+    time.fetch_add(10, Ordering::SeqCst);
+    let token = json_reply(server.dispatch(&poll("ci"))?)?;
+    assert_eq!(
+        inspect_jwt(field(&token, "access_token")?)?.1["amr"],
+        json!(["pwd"])
+    );
+    assert_eq!(server.dispatch(&poll("ci"))?.status, 400);
+    for approve in [Some(false), None] {
+        let start = json_reply(server.dispatch(&form(
+            "/common/oauth2/v2.0/devicecode",
+            &[("client_id", "ci")],
+        ))?)?;
+        if let Some(approve) = approve {
+            server.decide_device_authorization(
+                field(&start, "user_code")?,
+                field(&user, "access_token")?,
+                approve,
+            )?;
+        } else {
+            time.fetch_add(901, Ordering::SeqCst);
+        }
+        let reply = server.dispatch(&form(
+            "/common/oauth2/token",
+            &[
+                ("client_id", "ci"),
+                ("grant_type", "device_code"),
+                ("device_code", field(&start, "device_code")?),
+            ],
+        ))?;
+        let result: Value = serde_json::from_slice(&reply.body)?;
+        assert_eq!(
+            result["error"],
+            if approve.is_some() {
+                "access_denied"
+            } else {
+                "expired_token"
+            }
+        );
+    }
+    Ok(())
+}
+#[test]
+fn password_grant_cannot_bypass_mfa_and_application_tokens_have_only_roles() -> Result<()> {
+    let (_dir, mut server, _time) = backend()?;
+    let mut settings = policy()?;
+    settings.require_mfa = false;
+    server.set_authentication(settings)?;
+    let req = form(
+        "/common/oauth2/token",
+        &[
+            ("grant_type", "password"),
+            ("client_id", "ci"),
+            ("username", USER),
+            ("password", "correct horse battery staple"),
+            ("scope", "https://graph.microsoft.com/User.Read"),
+        ],
+    );
+    let token = json_reply(server.dispatch(&req)?)?;
+    let claims = inspect_jwt(field(&token, "access_token")?)?.1;
+    assert_eq!(claims["amr"], json!(["pwd"]));
+    let mut settings = policy()?;
+    settings.require_mfa = true;
+    server.set_authentication(settings)?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&server.dispatch(&req)?.body)?["error"],
+        "interaction_required"
+    );
+    server.register_confidential_client(
+        "ci",
+        "a-long-application-secret",
+        HashMap::from([(GRAPH.into(), vec!["User.Read.All".into()])]),
+    )?;
+    let req = form(
+        "/common/oauth2/token",
+        &[
+            ("grant_type", "client_credentials"),
+            ("client_id", "ci"),
+            ("client_secret", "a-long-application-secret"),
+            ("scope", "https://graph.microsoft.com/.default"),
+        ],
+    );
+    let reply = json_reply(server.dispatch(&req)?)?;
+    let claims = inspect_jwt(field(&reply, "access_token")?)?.1;
+    assert_eq!(claims["roles"], json!(["User.Read.All"]));
+    assert!(claims.get("scp").is_none());
+    assert!(claims.get("amr").is_none());
+    assert!(reply.get("refresh_token").is_none());
+    Ok(())
+}
+
+fn session_proof_v2(secret: &[u8], payload: &Value) -> Result<String> {
+    let context = [19u8; 24];
+    let bytes = serde_json::to_vec(payload)?;
+    let mut bound = context.to_vec();
+    bound.extend(&bytes);
+    // Independent MS-OAPXBC SP800-108 construction using OpenSSL HMAC.
+    let mut kdf = 1u32.to_be_bytes().to_vec();
+    kdf.extend(b"AzureAD-SecureConversation\0");
+    kdf.extend(openssl::sha::sha256(&bound));
+    kdf.extend(256u32.to_be_bytes());
+    let key = PKey::hmac(secret)?;
+    let mut mac = Signer::new(MessageDigest::sha256(), &key)?;
+    let derived = mac.sign_oneshot_to_vec(&kdf)?;
+    let header = serde_json::to_vec(&json!({"alg":"HS256","kdf_ver":2,"ctx":b64(&context)}))?;
+    let input = format!("{}.{}", url64(&header), url64(&bytes));
+    let key = PKey::hmac(&derived)?;
+    let mut mac = Signer::new(MessageDigest::sha256(), &key)?;
+    Ok(format!(
+        "{input}.{}",
+        url64(&mac.sign_oneshot_to_vec(input.as_bytes())?)
+    ))
+}
+#[test]
+fn legacy_prt_renewal_preserves_the_session_key_and_authentication_assurance() -> Result<()> {
+    let (_dir, mut server, _time) = backend()?;
+    let transport = certificate_key()?;
+    server.transport = Some(PKey::public_key_from_der(&transport.public_key_to_der()?)?);
+    let secret = [91u8; 32];
+    server.prts.insert(
+        "old-prt".into(),
+        Prt {
+            secret: secret.to_vec(),
+            expires: 1_800_003_600,
+            amr: vec!["pwd".into(), "otp".into(), "mfa".into()],
+        },
+    );
+    let challenge = json_reply(server.dispatch(&form(
+        "/common/oauth2/token",
+        &[("grant_type", "srv_challenge")],
+    ))?)?;
+    // ROADtools renew_prt deliberately has no aud but correlates the previous PRT.
+    let payload = json!({"client_id":"38aa3b87-a06d-4817-b275-7a316988d93b","iss":"aad:brokerplugin","grant_type":"refresh_token","scope":"openid aza ugs","refresh_token":"old-prt","previous_refresh_token":"old-prt","request_nonce":challenge["Nonce"]});
+    let signed = session_proof_v2(&secret, &payload)?;
+    let req = form(
+        "/common/oauth2/token",
+        &[
+            ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
+            ("request", &signed),
+        ],
+    );
+    let reply = server.dispatch(&req)?;
+    assert_eq!(reply.status, 200);
+    let compact = String::from_utf8(reply.body)?;
+    let parts: Vec<_> = compact.split('.').collect();
+    let header: Value = serde_json::from_slice(&unurl64(parts[0])?)?;
+    let context = unb64(field(&header, "ctx")?)?;
+    assert!(parts[4].is_empty());
+    let clear = openssl::symm::decrypt(
+        openssl::symm::Cipher::aes_256_cbc(),
+        &derive(&secret, &context)?,
+        Some(&unurl64(parts[2])?),
+        &unurl64(parts[3])?,
+    )?;
+    let value: Value = serde_json::from_slice(&clear)?;
+    let token = field(&value, "refresh_token")?;
+    assert_ne!(token, "old-prt");
+    assert_eq!(server.prts[token].secret, secret);
+    assert_eq!(
+        server.prts[token].amr,
+        json!(["pwd", "otp", "mfa"])
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(server.dispatch(&req)?.status, 400);
+    Ok(())
+}
+#[test]
+fn password_change_requires_the_current_password_and_rotated_confirmation_state() -> Result<()> {
+    let (_dir, mut server, _time) = backend()?;
+    let mut settings = policy()?;
+    settings.password_change_required = true;
+    server.set_authentication(settings)?;
+    let page = password_login(&mut server)?;
+    assert_eq!(page["pgid"], "ConvergedChangePassword");
+    let begun=json_reply(server.dispatch(&request("POST","/common/sspr/begin",json!({"Ctx":page["sCtx"],"FlowToken":page["sFT"],"OldPassword":"correct horse battery staple","NewPassword":"new distinct password value"})))?)?;
+    assert_eq!(begun["IsJobPending"], true);
+    assert_ne!(begun["FlowToken"], page["sFT"]);
+    let mut payload = json!({"Ctx":begun["Ctx"],"FlowToken":begun["FlowToken"],"currentpasswd":"wrong","confirmnewpasswd":"new distinct password value","canary":page["canary"]});
+    assert_eq!(
+        server
+            .dispatch(&request("POST", "/common/sspr/confirm", payload.clone()))?
+            .status,
+        400
+    );
+    payload["currentpasswd"] = json!("correct horse battery staple");
+    assert_eq!(
+        server
+            .dispatch(&request("POST", "/common/sspr/confirm", payload.clone()))?
+            .status,
+        200
+    );
+    assert_eq!(
+        server
+            .dispatch(&request("POST", "/common/sspr/confirm", payload))?
+            .status,
+        400
+    );
+    assert!(!server.verify_password(USER, "correct horse battery staple")?);
+    assert!(server.verify_password(USER, "new distinct password value")?);
+    assert!(server.refresh.is_empty());
+    Ok(())
+}
+#[test]
+fn directory_partitions_never_share_tokens_or_login_state() -> Result<()> {
+    let (dir, mut first, _time) = backend()?;
+    let token = first.token(&Selection {
+        client: "ci".into(),
+        resource: GRAPH.into(),
+        ..Default::default()
+    })?;
+    let mut second_config = fixture();
+    second_config.oid = "other-user".into();
+    second_config.user = "other@example.test".into();
+    let second = EntraServer::new(dir.path(), second_config)?;
+    let mut directory = super::directory::DirectoryServer::default();
+    let a = directory.insert(first)?;
+    let b = directory.insert(second)?;
+    let keys: Value = serde_json::from_slice(
+        &directory
+            .dispatch(
+                &a,
+                &request("GET", "/common/discovery/v2.0/keys", Value::Null),
+            )?
+            .body,
+    )?;
+    assert_eq!(keys["keys"].as_array().unwrap().len(), 2);
+    let mut req = request("GET", "/v1.0/me", Value::Null);
+    req.headers.insert(
+        "authorization".into(),
+        format!("Bearer {}", field(&token, "access_token")?),
+    );
+    assert_eq!(directory.dispatch(&a, &req)?.status, 200);
+    assert_eq!(directory.dispatch(&b, &req)?.status, 401);
+    Ok(())
+}

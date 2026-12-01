@@ -1,0 +1,10 @@
+[package]
+name = "libhimmelblau-public-client-feature-check"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+libhimmelblau = { version = "=0.8.47", default-features = false }

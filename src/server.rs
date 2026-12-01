@@ -1,13 +1,20 @@
 //! Entra ID-compatible authentication server implementation.
 //!
-//! Currently supports a single configured tenant/principal, TAP authentication,
-//! device registration, Hello keys and PRT/token exchanges. Directory backends,
-//! durable state and additional Entra protocols are TODO.
+//! Implements local MFA, OAuth/OIDC, device/Hello/PRT exchanges and a Graph subset.
+//! Directory adapters, isolated partitions and encrypted snapshots are library
+//! APIs; remaining protocol/integration work is tracked in docs/RESEARCH.md.
 
+pub mod authentication;
+pub mod directory;
+mod graph;
+mod oauth;
+mod password_change;
+mod storage;
 use crate::crypto::*;
 #[cfg(test)]
 use anyhow::Context;
 use anyhow::{Result, ensure};
+use authentication::AuthenticationState;
 use compact_jwt::crypto::JwsRs256Signer;
 use openssl::{
     asn1::Asn1Time,
@@ -22,6 +29,7 @@ use openssl::{
         },
     },
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 #[cfg(feature = "test-support")]
 use std::path::PathBuf;
@@ -58,6 +66,7 @@ enum Failure {
     /// Bearer is valid for its audience but lacks the route permission.
     /// Graph uses 403; other routes stay 401 so a permission failure is not a 200.
     Forbidden,
+    InteractionRequired,
     InvalidScope,
     InvalidClient,
     InvalidRequest,
@@ -79,7 +88,8 @@ impl Failure {
                 }
             }
             Self::NotFound | Self::UnsupportedEndpoint => 404,
-            Self::InvalidScope
+            Self::InteractionRequired
+            | Self::InvalidScope
             | Self::InvalidClient
             | Self::InvalidRequest
             | Self::InvalidGrant
@@ -88,6 +98,7 @@ impl Failure {
     }
     fn oauth_error(self) -> &'static str {
         match self {
+            Self::InteractionRequired => "interaction_required",
             Self::InvalidScope => "invalid_scope",
             Self::InvalidClient => "invalid_client",
             Self::InvalidRequest | Self::BearerMissing => "invalid_request",
@@ -231,9 +242,9 @@ pub(crate) fn certificate(
     Ok(builder.build())
 }
 
-/// Configuration for the implemented single-tenant, single-principal subset.
-/// TODO: directory-backed identity lookup and multiple tenants/principals.
-#[derive(Clone)]
+/// Identity, service and client configuration for one principal/device partition.
+/// See `directory::DirectoryServer` for isolated multiple-principal embedding.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ServerConfig {
     pub domain: String,
     pub user: String,
@@ -254,7 +265,7 @@ pub struct ServerConfig {
 }
 /// Authorization policy for a registered public client. Resource keys are audience
 /// identifiers; the supported Graph/DRS aliases are normalized before lookup.
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ClientConfig {
     pub client_id: String,
     pub redirect_uris: Vec<String>,
@@ -278,8 +289,8 @@ impl ServerConfig {
             "four service hosts required"
         );
         ensure!(
-            !self.domain.is_empty() && !self.user.is_empty() && !self.tap.is_empty(),
-            "identity and TAP required"
+            !self.domain.is_empty() && !self.user.is_empty(),
+            "identity required"
         );
         for (index, client) in self.clients.iter().enumerate() {
             ensure!(!client.client_id.is_empty(), "empty registered client");
@@ -298,6 +309,7 @@ impl ServerConfig {
     }
 }
 
+#[derive(Serialize, Deserialize)]
 struct LoginSession {
     flow: String,
     context: String,
@@ -305,7 +317,7 @@ struct LoginSession {
     selection: Selection,
     expires: u64,
 }
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Selection {
     redirect: String,
     resource: String,
@@ -315,6 +327,10 @@ struct Selection {
     nonce: Option<String>,
     challenge: Option<String>,
     challenge_method: Option<String>,
+    #[serde(default)]
+    amr: Vec<String>,
+    #[serde(default)]
+    force_mfa: bool,
 }
 fn is_reserved_scope(scope: &str) -> bool {
     matches!(
@@ -328,7 +344,7 @@ impl Selection {
         for scope in self
             .scope
             .split_whitespace()
-            .filter(|scope| !matches!(*scope, "openid" | "profile" | "email" | "offline_access"))
+            .filter(|scope| !is_reserved_scope(scope))
         {
             let resource = scope
                 .rsplit_once('/')
@@ -366,6 +382,8 @@ impl Selection {
     }
     fn from_query(query: &HashMap<String, String>) -> Result<Self> {
         Ok(Self {
+            amr: vec![],
+            force_mfa: query.get("amr_values").is_some_and(|v| v.contains("mfa")),
             redirect: parameter(query, "redirect_uri")?.to_string(),
             state: query.get("state").cloned(),
             nonce: query.get("nonce").cloned(),
@@ -383,11 +401,15 @@ impl Selection {
 
 // Keep grant context with opaque artifacts. In particular, refresh tokens are
 // multi-resource credentials, not a license to change the authenticated client.
+#[derive(Serialize, Deserialize)]
 struct Grant {
     selection: Selection,
     expires: u64,
 }
+#[derive(Serialize, Deserialize)]
 pub(crate) struct Prt {
+    #[serde(default)]
+    pub(crate) amr: Vec<String>,
     pub(crate) secret: Vec<u8>,
     pub(crate) expires: u64,
 }
@@ -442,10 +464,14 @@ impl Reply {
     }
 }
 
-/// Entra-compatible protocol state. Storage currently lives in memory.
-/// TODO: persistent state, multiple principals and directory integration.
+/// Entra-compatible protocol state with optional encrypted persistence.
+/// A DirectoryServer manages multiple isolated principal/device partitions.
 pub struct EntraServer {
     config: ServerConfig,
+    authentication: AuthenticationState,
+    oauth: oauth::OAuthState,
+    persistence: Option<storage::Persistence>,
+    storage_faulted: bool,
     #[cfg(feature = "test-support")]
     directory: PathBuf,
     ca: X509,
@@ -483,6 +509,10 @@ impl EntraServer {
         config.validate()?;
         Ok(Self {
             config,
+            authentication: AuthenticationState::default(),
+            oauth: oauth::OAuthState::default(),
+            persistence: None,
+            storage_faulted: false,
             #[cfg(feature = "test-support")]
             directory: directory.into(),
             ca: X509::from_pem(&fs::read(directory.join("ca.pem"))?)?,
@@ -508,6 +538,8 @@ impl EntraServer {
     }
     fn expire(&mut self) -> Result<()> {
         let time = self.time()?;
+        self.authentication.expire(time);
+        self.oauth.expire(time);
         self.sessions.retain(|_, v| v.expires > time);
         self.codes.retain(|_, v| v.expires > time);
         self.refresh.retain(|_, v| v.expires > time);
@@ -600,9 +632,10 @@ impl EntraServer {
         // Sign both tokens before storing grants. A signing failure must not
         // leave a refresh token that was never returned to the client.
         let access = self.jwt(&json!({"name":self.config.display_name,"oid":self.config.oid,"upn":self.config.user,"tid":self.config.tenant,
-            "amr":["ngcmfa"],"aud":audience,"appid":selection.client,"scp":permissions.join(" "),
+            "jti":handle()?,"amr":selection.amr,"ver":"2.0","azp":selection.client,"nbf":issued,"aud":audience,"appid":selection.client,"scp":permissions.join(" "),
             "iss":format!("{login}/{}/v2.0", self.config.tenant),"iat":issued,"exp":issued+3600}))?;
         let mut identity = self.identity(&selection.client)?;
+        identity["amr"] = json!(selection.amr);
         if let Some(nonce) = &selection.nonce {
             identity["nonce"] = json!(nonce);
         }
@@ -610,18 +643,21 @@ impl EntraServer {
         let client_info = url64(&serde_json::to_vec(
             &json!({"uid":self.config.oid,"utid":self.config.tenant}),
         )?);
+        let mut granted = selection.clone();
+        granted.resource = audience;
+        granted.scope = selection.response_scope(&permissions);
         let refresh = handle()?;
         self.refresh.insert(
             refresh.clone(),
             Grant {
-                selection: selection.clone(),
+                selection: granted.clone(),
                 expires: issued + 86400,
             },
         );
         self.access.insert(
             access.clone(),
             Grant {
-                selection: selection.clone(),
+                selection: granted.clone(),
                 expires: issued + 3600,
             },
         );
@@ -693,23 +729,29 @@ impl EntraServer {
                         Failure::InvalidGrant,
                         "expired PRT",
                     )?;
-                    verify_session(compact, &secret.secret, &unb64(field(&header, "ctx")?)?)
+                    verify_session_proof(compact, &secret.secret)
                 }
             }
             _ => Err(reject(Failure::InvalidGrant, "unsupported proof algorithm")),
         }
     }
     fn prt(&mut self) -> Result<Value> {
+        self.prt_with_amr(vec!["ngcmfa".into()])
+    }
+    fn prt_with_amr(&mut self, amr: Vec<String>) -> Result<Value> {
+        self.prt_with_session(amr, random::<32>()?.to_vec())
+    }
+    fn prt_with_session(&mut self, amr: Vec<String>, secret: Vec<u8>) -> Result<Value> {
         let transport = self
             .transport
             .as_ref()
             .ok_or_else(|| reject(Failure::InvalidRequest, "missing transport key"))?;
-        let secret = random::<32>()?.to_vec();
         let handle = handle()?;
         let wrapped = session_jwe(&secret, transport)?;
         self.prts.insert(
             handle.clone(),
             Prt {
+                amr,
                 secret,
                 expires: self.time()? + 86400,
             },
@@ -740,8 +782,26 @@ impl EntraServer {
         Ok(url.into())
     }
     pub fn dispatch(&mut self, request: &Request) -> Result<Reply> {
-        match self.dispatch_inner(request) {
-            Ok(reply) => Ok(reply),
+        ensure!(
+            !self.storage_faulted,
+            "persistent storage failed; restart after repairing storage"
+        );
+        let result = self.dispatch_inner(request);
+        if let Err(error) = self.checkpoint() {
+            self.storage_faulted = true;
+            return Err(error);
+        }
+        match result {
+            Ok(mut reply) => {
+                reply
+                    .headers
+                    .push(("Cache-Control".into(), "no-store".into()));
+                reply.headers.push(("Pragma".into(), "no-cache".into()));
+                reply
+                    .headers
+                    .push(("X-Content-Type-Options".into(), "nosniff".into()));
+                Ok(reply)
+            }
             Err(error) => {
                 // Diagnostics stay on the server. Responses use Failure, so
                 // rewording a message cannot change the status or OAuth code.
@@ -752,7 +812,7 @@ impl EntraServer {
                 if failure.is_some_and(Failure::unexpected) {
                     self.event("unexpected_request")?;
                 }
-                let graph = path.starts_with("/v1.0/");
+                let graph = path.starts_with("/v1.0/") || path.starts_with("/beta/");
                 if graph {
                     let status = failure.map(|kind| kind.status(true)).unwrap_or(400);
                     let code = failure
@@ -820,6 +880,28 @@ impl EntraServer {
         let login = format!("https://{}", self.config.hosts[0]);
         let drs = format!("https://{}", self.config.hosts[1]);
         let graph_url = format!("https://{}", self.config.hosts[2]);
+        let segments: Vec<_> = path.split('/').collect();
+        if segments.get(2).is_some_and(|part| {
+            matches!(
+                part.to_ascii_lowercase().as_str(),
+                "oauth2" | "v2.0" | "discovery"
+            )
+        }) {
+            let tenant = segments.get(1).copied().unwrap_or("");
+            require(
+                matches!(tenant, "common" | "organizations")
+                    || tenant == self.config.tenant
+                    || tenant == self.config.domain,
+                Failure::NotFound,
+                "unknown authority tenant",
+            )?;
+        }
+        if let Some(reply) = self.graph_route(request, path, &query, &data)? {
+            return Ok(reply);
+        }
+        if let Some(reply) = self.oauth_route(request, path, &query, &form)? {
+            return Ok(reply);
+        }
         match (request.method.as_str(), path) {
             ("GET", "/") => Reply::json(json!({})),
             ("GET", "/odc/v2.1/federationProvider") => {
@@ -833,6 +915,22 @@ impl EntraServer {
                     json!({"tenantId":self.config.tenant,"authority_host":self.config.hosts[0],"graph":graph_url}),
                 )
             }
+            ("GET", p) if p.starts_with("/EnrollmentServer/nonce/") => {
+                self.bearer(request, DRS_AUDIENCES, "user_impersonation")?;
+                require(
+                    p == format!("/EnrollmentServer/nonce/{}/", self.config.tenant),
+                    Failure::NotFound,
+                    "unknown nonce tenant",
+                )?;
+                require(
+                    self.nonces.len() < MAX_PENDING_ANONYMOUS,
+                    Failure::InvalidGrant,
+                    "too many challenges",
+                )?;
+                let nonce = handle()?;
+                self.nonces.insert(nonce.clone(), self.time()? + 300);
+                Reply::json(json!({"Value":nonce}))
+            }
             ("GET", p) if p.ends_with("/Discover") => {
                 self.bearer(request, DRS_AUDIENCES, "user_impersonation")?;
                 Reply::json(
@@ -841,7 +939,10 @@ impl EntraServer {
                 )
             }
             ("GET", p) if p.to_lowercase().ends_with("/authorize") => {
-                let selection = Selection::from_query(&query)?;
+                if query.contains_key("fido") {
+                    return self.fido_challenge(&query);
+                }
+                let mut selection = Selection::from_query(&query)?;
                 self.validate_authorization(&selection)?;
                 require(
                     selection
@@ -872,6 +973,21 @@ impl EntraServer {
                 }
                 if let Some(proof) = request.headers.get("x-ms-refreshtokencredential") {
                     let payload = self.proof(proof, Proof::Session)?;
+                    selection.amr = self
+                        .prts
+                        .get(field(&payload, "refresh_token")?)
+                        .ok_or_else(|| reject(Failure::InvalidGrant, "unknown PRT"))?
+                        .amr
+                        .clone();
+                    require(
+                        !selection.force_mfa
+                            || selection
+                                .amr
+                                .iter()
+                                .any(|a| matches!(a.as_str(), "mfa" | "ngcmfa")),
+                        Failure::InteractionRequired,
+                        "PRT lacks MFA",
+                    )?;
                     self.nonce(field(&payload, "request_nonce")?)?;
                     // Browser PRT cookies may arrive without a device header.
                     // If supplied, the header must prove the registered RSA key.
@@ -894,7 +1010,8 @@ impl EntraServer {
                 let flow = handle()?;
                 let context = handle()?;
                 let canary = handle()?;
-                let config = json!({"sessionId":session,"sFT":flow,"sCtx":context,"canary":canary,
+                let config = json!({"pgid":"ConvergedSignIn","sessionId":session,"sFT":flow,"sCtx":context,"canary":canary,
+                    "urlFidoLogin":format!("{login}/common/fido"),"urlResume":format!("{login}/common/login"),"iAllowedIdentities":2,
                     "urlPost":format!("{login}/common/login"),"urlGetCredentialType":format!("{login}/common/GetCredentialType")});
                 self.sessions.insert(
                     session,
@@ -907,13 +1024,35 @@ impl EntraServer {
                     },
                 );
                 Ok(Reply::text(
-                    format!("<script>$Config={config};\n//]]></script>"),
+                    format!(
+                        "<script>$Config={};\n//]]></script>",
+                        config.to_string().replace('<', "\\u003c")
+                    ),
                     "text/html",
                 ))
             }
-            ("POST", p) if p.ends_with("/GetCredentialType") => Reply::json(json!({
-                "IfExistsResult":if field(&data,"username")?.eq_ignore_ascii_case(&self.config.user) {0} else {1},
-                "ThrottleStatus":0,"Credentials":{"PrefCredential":13,"HasPassword":false,"HasAccessPass":true}})),
+            ("POST", p) if p.ends_with("/GetCredentialType") => self.credential_type(&data),
+            ("POST", p) if p.starts_with("/common/sspr/") => {
+                let payload = if data.is_null() {
+                    let mut v = serde_json::to_value(&form)?;
+                    v["Ctx"] = json!(form.get("ctx"));
+                    v["FlowToken"] = json!(form.get("flowToken"));
+                    v
+                } else {
+                    data
+                };
+                self.password_change(p, &payload)
+            }
+            ("POST", "/common/fido") => self.fido_challenge(&form),
+            ("POST", "/common/SAS/BeginAuth") => self.begin_auth(request, &data),
+            ("POST", "/common/SAS/EndAuth") => self.end_auth(request, &data),
+            ("GET", "/common/SAS/EndAuth") => self.poll_auth(request, &query),
+            ("POST", "/common/SAS/ProcessAuth") => self.process_auth(&form),
+            ("POST", "/common/login") if form.contains_key("wresult") => {
+                self.federated_login(&form)
+            }
+            ("POST", "/common/login") if form.contains_key("assertion") => self.fido_login(&form),
+            ("POST", "/common/login") if form.contains_key("passwd") => self.password_login(&form),
             ("POST", "/common/login") => {
                 let session = self
                     .sessions
@@ -932,7 +1071,12 @@ impl EntraServer {
                     Failure::InvalidGrant,
                     "unknown user",
                 )?;
-                if parameter(&form, "accesspass")? != self.config.tap {
+                require(
+                    self.authentication.policy.tap_passwordless,
+                    Failure::InvalidGrant,
+                    "TAP is restricted to post-password step-up",
+                )?;
+                if !self.verify_tap(parameter(&form, "accesspass")?)? {
                     self.event("tap_rejected")?;
                     let mut url = Url::parse(&session.selection.redirect)?;
                     url.query_pairs_mut()
@@ -944,7 +1088,9 @@ impl EntraServer {
                     return Ok(Reply::redirect(url.into()));
                 }
                 self.event("tap_accepted")?;
-                Ok(Reply::redirect(self.code(session.selection)?))
+                let mut selection = session.selection;
+                selection.amr = vec!["tap".into(), "mfa".into()];
+                Ok(Reply::redirect(self.code(selection)?))
             }
             ("POST", p) if p.to_lowercase().ends_with("/token") => self.token_request(&form),
             ("POST", "/EnrollmentServer/device/") => {
@@ -967,6 +1113,15 @@ impl EntraServer {
             }
             ("POST", "/EnrollmentServer/key/") => {
                 self.bearer(request, DRS_AUDIENCES, "user_impersonation")?;
+                require(
+                    self.bearer_grant(request)?
+                        .selection
+                        .amr
+                        .iter()
+                        .any(|amr| matches!(amr.as_str(), "mfa" | "ngcmfa")),
+                    Failure::Forbidden,
+                    "Hello provisioning requires MFA",
+                )?;
                 self.hello = Some(rsa_blob(field(&data, "kngc")?)?);
                 self.event("hello_registered")?;
                 Reply::json(json!({}))
@@ -1045,9 +1200,7 @@ impl EntraServer {
                     }
                     Reply::json(result)
                 } else {
-                    Reply::json(
-                        json!({"id":self.config.oid,"displayName":self.config.display_name,"userPrincipalName":self.config.user,"onPremisesSamAccountName":null}),
-                    )
+                    Reply::json(self.graph_user())
                 }
             }
             // TODO: implement the remaining Entra endpoints.
@@ -1061,6 +1214,25 @@ impl EntraServer {
         let login = format!("https://{}", self.config.hosts[0]);
         // `dispatch_inner` already dropped expired artifacts.
         let grant = parameter(form, "grant_type")?;
+        require(
+            form.get("token_type").is_none_or(|kind| kind == "Bearer")
+                && !form.contains_key("req_cnf")
+                && !form.contains_key("requested_token_use"),
+            Failure::UnsupportedGrant,
+            "unsupported token/proof purpose",
+        )?;
+        require(
+            form.get("prt_protocol_version")
+                .is_none_or(|version| version == "3.0"),
+            Failure::UnsupportedGrant,
+            "unsupported PRT protocol version",
+        )?;
+        if form
+            .get("client_id")
+            .is_some_and(|id| self.is_confidential(id))
+        {
+            self.authenticate_confidential(form)?;
+        }
         if grant == "srv_challenge" {
             require(
                 self.nonces.len() < MAX_PENDING_ANONYMOUS,
@@ -1072,6 +1244,11 @@ impl EntraServer {
             return Reply::json(json!({"Nonce":nonce}));
         }
         match grant {
+            "password" => self.password_grant(form),
+            "client_credentials" => self.application_token(form),
+            "urn:ietf:params:oauth:grant-type:device_code" | "device_code" => {
+                self.device_token(form)
+            }
             "authorization_code" => {
                 let selection = self
                     .codes
@@ -1121,7 +1298,12 @@ impl EntraServer {
             }
             "urn:ietf:params:oauth:grant-type:jwt-bearer" => {
                 let v3 = form.get("prt_protocol_version").map(String::as_str) == Some("3.0");
-                let key = if v3 {
+                let (_, unverified) = inspect_jwt(parameter(form, "request")?)?;
+                let renewal = unverified
+                    .get("refresh_token")
+                    .and_then(Value::as_str)
+                    .is_some_and(|token| self.prts.contains_key(token));
+                let key = if v3 || renewal {
                     Proof::Session
                 } else {
                     Proof::Rsa(
@@ -1131,6 +1313,15 @@ impl EntraServer {
                     )
                 };
                 let payload = self.proof(parameter(form, "request")?, key)?;
+                require(
+                    !payload.as_object().is_some_and(|object| {
+                        ["cert_token_use", "csr", "req_cnf", "token_type"]
+                            .iter()
+                            .any(|field| object.contains_key(*field))
+                    }),
+                    Failure::UnsupportedGrant,
+                    "unsupported signed token/proof purpose",
+                )?;
                 self.nonce(field(&payload, "request_nonce")?)?;
                 if let Some(assertion) = payload.get("assertion").and_then(Value::as_str) {
                     let assertion = self.proof(
@@ -1183,6 +1374,11 @@ impl EntraServer {
                         .secret
                         .clone();
                     let selection = Selection {
+                        amr: self
+                            .prts
+                            .get(refresh)
+                            .map(|prt| prt.amr.clone())
+                            .unwrap_or_default(),
                         scope: field(&payload, "scope")?.into(),
                         client: field(&payload, "client_id")?.into(),
                         resource: payload
@@ -1197,6 +1393,52 @@ impl EntraServer {
                     self.event("prt_access_token")?;
                     return Ok(Reply::text(
                         jwe(&serde_json::to_vec(&result)?, &secret, &context)?,
+                        "text/plain",
+                    ));
+                }
+                if renewal {
+                    require(
+                        field(&payload, "iss")? == "aad:brokerplugin"
+                            && (payload
+                                .get("aud")
+                                .and_then(Value::as_str)
+                                .is_some_and(|aud| aud == self.config.hosts[0])
+                                || (payload.get("aud").is_none()
+                                    && payload
+                                        .get("previous_refresh_token")
+                                        .and_then(Value::as_str)
+                                        == Some(refresh)))
+                            && field(&payload, "grant_type")? == "refresh_token"
+                            && field(&payload, "client_id")?
+                                == "38aa3b87-a06d-4817-b275-7a316988d93b",
+                        Failure::InvalidGrant,
+                        "invalid PRT renewal binding",
+                    )?;
+                    require(
+                        field(&payload, "scope")?
+                            .split_whitespace()
+                            .any(|scope| scope == "aza"),
+                        Failure::InvalidScope,
+                        "PRT renewal requires aza scope",
+                    )?;
+                    let amr = self
+                        .prts
+                        .get(refresh)
+                        .ok_or_else(|| reject(Failure::InvalidGrant, "unknown PRT"))?
+                        .amr
+                        .clone();
+                    let secret = self
+                        .prts
+                        .get(refresh)
+                        .ok_or_else(|| reject(Failure::InvalidGrant, "unknown PRT"))?
+                        .secret
+                        .clone();
+                    let result = self.prt_with_session(amr, secret.clone())?;
+                    // Non-v3 broker response is encrypted with the existing session
+                    // key, while the replacement preserves the broker session key.
+                    let context = random::<24>()?;
+                    return Ok(Reply::text(
+                        legacy_prt_response(&serde_json::to_vec(&result)?, &secret, &context)?,
                         "text/plain",
                     ));
                 }
@@ -1224,7 +1466,7 @@ impl EntraServer {
                     Failure::InvalidGrant,
                     "enrollment refresh requires a DRS grant",
                 )?;
-                Reply::json(self.prt()?)
+                Reply::json(self.prt_with_amr(original.amr)?)
             }
             // TODO: implement the remaining OAuth/Entra grant types.
             _ => Err(reject(Failure::UnsupportedGrant, "TODO: unsupported grant")),
@@ -1246,7 +1488,7 @@ fn refreshed_selection(
 ) -> Result<Selection> {
     let resource = form.get("resource");
     let scope = form.get("scope");
-    let selection = match (resource, scope) {
+    let mut selection = match (resource, scope) {
         (None, None) => Selection {
             resource: original.resource.clone(),
             scope: original.scope.clone(),
@@ -1294,11 +1536,17 @@ fn refreshed_selection(
             selection
         }
     };
+    selection.amr = original.amr.clone();
     Ok(selection)
 }
 
 /// Serve Entra-compatible HTTPS requests, bounded to one MiB per request.
 pub fn serve(directory: &Path, port: u16, config: ServerConfig) -> Result<()> {
+    serve_with_backend(directory, port, EntraServer::new(directory, config)?)
+}
+/// Serve an explicitly configured authentication backend, including attached
+/// providers and restored persistence, with the standard HTTPS transport.
+pub fn serve_with_backend(directory: &Path, port: u16, backend: EntraServer) -> Result<()> {
     let server = Server::https(
         ("0.0.0.0", port),
         SslConfig {
@@ -1307,7 +1555,6 @@ pub fn serve(directory: &Path, port: u16, config: ServerConfig) -> Result<()> {
         },
     )
     .map_err(|e| anyhow::anyhow!("TLS listener: {e}"))?;
-    let backend = EntraServer::new(directory, config)?;
     serve_requests(std::sync::Arc::new(server), backend);
     Ok(())
 }
@@ -1546,6 +1793,7 @@ mod tests {
         backend.prts.insert(
             "ci-prt".into(),
             Prt {
+                amr: vec!["ngcmfa".into()],
                 secret: secret.clone(),
                 expires: now()? + 300,
             },
@@ -1568,6 +1816,7 @@ mod tests {
         backend.prts.insert(
             "ci-prt".into(),
             Prt {
+                amr: vec!["ngcmfa".into()],
                 secret: secret.clone(),
                 expires: now()? + 300,
             },
@@ -1727,6 +1976,7 @@ mod tests {
         server.prts.insert(
             "prt".into(),
             Prt {
+                amr: vec!["ngcmfa".into()],
                 secret: vec![1; 32],
                 expires: server.time()? + 86400,
             },
@@ -1806,6 +2056,7 @@ mod tests {
         server.prts.insert(
             "prt".into(),
             Prt {
+                amr: vec!["ngcmfa".into()],
                 secret: secret.clone(),
                 expires: now()? + 300,
             },
@@ -1860,6 +2111,7 @@ mod tests {
         server.prts.insert(
             "prt".into(),
             Prt {
+                amr: vec!["ngcmfa".into()],
                 secret: secret.clone(),
                 expires: now()? + 300,
             },
@@ -2158,7 +2410,7 @@ mod tests {
         }
         let password = server.dispatch(&form_request(
             "/common/oauth2/token",
-            &[("grant_type", "password")],
+            &[("grant_type", "unknown_grant")],
         ))?;
         assert_eq!(password.status, 400);
         assert_eq!(oauth_error(&password), "unsupported_grant_type");
@@ -2276,3 +2528,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod feature_tests;

@@ -130,6 +130,41 @@ pub fn verify_session(compact: &str, secret: &[u8], context: &[u8]) -> Result<Va
         .from_json()?)
 }
 
+/// MS-OAPXBC KDF v2 binds the raw decoded JWT payload bytes, including its
+/// original whitespace/key order, into SHA256(ctx || payload). Never reserialize
+/// the JSON before deriving the verifier. Unknown KDF versions fail closed.
+pub fn verify_session_proof(compact: &str, secret: &[u8]) -> Result<Value> {
+    let (header, _) = inspect_jwt(compact)?;
+    ensure!(header["alg"] == "HS256", "session proof requires HS256");
+    let context = unb64(
+        header
+            .get("ctx")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("missing context"))?,
+    )?;
+    ensure!(
+        matches!(context.len(), 24 | 32),
+        "unsupported session context length"
+    );
+    match header.get("kdf_ver") {
+        None | Some(Value::Number(_))
+            if header.get("kdf_ver").is_none_or(|v| v.as_u64() == Some(1)) =>
+        {
+            verify_session(compact, secret, &context)
+        }
+        Some(value) if value.as_u64() == Some(2) => {
+            let encoded = compact
+                .split('.')
+                .nth(1)
+                .ok_or_else(|| anyhow::anyhow!("missing JWT payload"))?;
+            let mut bound = context;
+            bound.extend(unurl64(encoded)?);
+            verify_session(compact, secret, &openssl::sha::sha256(&bound))
+        }
+        _ => anyhow::bail!("unsupported KDF version"),
+    }
+}
+
 struct Direct<'a> {
     context: &'a [u8],
 }
@@ -154,6 +189,26 @@ pub fn jwe(payload: &[u8], secret: &[u8], context: &[u8]) -> Result<String> {
             &JweBuilder::from(payload.to_vec()).build(),
         )?
         .to_string())
+}
+
+/// Legacy MS-OAPXBC v2 response framing. Microsoft-labelled A256GCM legacy
+/// responses use CBC/PKCS#7 with an empty authentication-tag segment; consumers
+/// including libhimmelblau and ROADtools select this framing for v2 renewal.
+/// Only use over authenticated TLS after verifying the session proof/nonce.
+/// PRT v3 responses must continue using authenticated `jwe` above.
+pub fn legacy_prt_response(payload: &[u8], secret: &[u8], context: &[u8]) -> Result<String> {
+    let key = derive(secret, context)?;
+    let iv = random::<16>()?;
+    let encrypted = openssl::symm::encrypt(
+        openssl::symm::Cipher::aes_256_cbc(),
+        &key,
+        Some(&iv),
+        payload,
+    )?;
+    let header = url64(&serde_json::to_vec(
+        &serde_json::json!({"alg":"dir","enc":"A256GCM","ctx":b64(context)}),
+    )?);
+    Ok(format!("{header}..{}.{}.", url64(&iv), url64(&encrypted)))
 }
 
 pub fn session_jwe(secret: &[u8], transport: &PKey<Public>) -> Result<String> {
@@ -238,5 +293,50 @@ mod tests {
         parts[0] = url64(br#"{"alg":"dir","enc":"A256GCM","ctx":"changed"}"#);
         assert!(decrypt(&parts.join("."), &key).is_err());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod kdf_v2_tests {
+    use super::*;
+    use openssl::{hash::MessageDigest, pkey::PKey, sign::Signer};
+    #[test]
+    fn roadtools_kdf_v2_uses_raw_payload_and_rejects_version_downgrade() -> Result<()> {
+        let secret: Vec<_> = (0..32).collect();
+        let context: Vec<_> = (0..24).collect();
+        let body = br#"{ "refresh_token": "prt", "iat": 123 }"#;
+        let mut bound = context.clone();
+        bound.extend(body);
+        let derived = derive(&secret, &openssl::sha::sha256(&bound))?;
+        // Independently calculated with Python hmac/hashlib and a counter-mode KDF.
+        assert_eq!(
+            derived
+                .iter()
+                .map(|v| format!("{v:02x}"))
+                .collect::<String>(),
+            "3651637b59670ef135637730e4c54a978deab5f6b93dee23b484dd4fa39a86d8"
+        );
+        for version in [2, 1, 3] {
+            let header = json_header(version, &context);
+            let input = format!("{}.{}", url64(&serde_json::to_vec(&header)?), url64(body));
+            let key = PKey::hmac(&derived)?;
+            let mut signer = Signer::new(MessageDigest::sha256(), &key)?;
+            let compact = format!(
+                "{input}.{}",
+                url64(&signer.sign_oneshot_to_vec(input.as_bytes())?)
+            );
+            let result = verify_session_proof(&compact, &secret);
+            assert_eq!(result.is_ok(), version == 2);
+            if version == 2 {
+                assert_eq!(result?["refresh_token"], "prt");
+                let canonical = serde_json::to_vec(&serde_json::from_slice::<Value>(body)?)?;
+                let tampered = compact.replacen(&url64(body), &url64(&canonical), 1);
+                assert!(verify_session_proof(&tampered, &secret).is_err());
+            }
+        }
+        Ok(())
+    }
+    fn json_header(version: u64, ctx: &[u8]) -> Value {
+        serde_json::json!({"alg":"HS256","kdf_ver":version,"ctx":b64(ctx)})
     }
 }

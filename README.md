@@ -1,40 +1,37 @@
 # Mittelblau
 
-Mittelblau is an Entra ID-compatible authentication server implementation in Rust.
-It uses Kanidm's `compact_jwt` and `crypto-glue` libraries for protocol cryptography.
+Mittelblau is an embeddable Entra ID-compatible authentication server in Rust,
+using Kanidm's `compact_jwt` and `crypto-glue` for protocol cryptography.
 
-The initial implementation supports a small part of Entra ID: TAP authentication,
-device registration, Hello key provisioning, PRT issuance and access-token/SSO
-exchanges. Additional behavior is TODO; this is the implementation that will be
-extended as more of the Entra protocols are supported.
+It implements TAP, password and local MFA, trusted-key WebAuthn assertions,
+OAuth/OIDC code/PKCE/refresh/device/application grants, signed device registration,
+Hello/PRT exchanges and a bounded Graph subset. It is an evolving protocol
+implementation with explicit limitations, not a complete replacement for Entra ID.
 
-## Using the implementation
+`server::EntraServer` accepts transport-independent requests. Configure local
+credentials using `set_authentication`, attach directory/delivery providers as
+needed, and optionally enable encrypted snapshots with `enable_persistence`.
+The caller supplies CA/TLS material, ServerConfig and the snapshot encryption
+key. No open administrative or enrollment UI is installed. Trusted embedding
+APIs manage policy and enrolled credentials. Default policy preserves the original
+static TAP; disable `legacy_tap` when configuring password/MFA accounts.
 
-The normal library API is `mittelblau::server`. `EntraServer` processes protocol
-requests and `serve` runs its HTTPS transport. `ServerConfig` supplies the current
-single tenant/principal, TAP, identity IDs, service hostnames and registered
-clients with exact redirect URIs and consented API permissions. Server behavior
-is available with the default Cargo features and does not depend on CI fixtures.
+`server::serve` is a convenience HTTPS listener for the original single-principal
+configuration. Embedders using new policies or directory partitions should
+configure their EntraServer and use `serve_with_backend` or call `dispatch` from their transport.
 
-The current state is in memory and supports one principal/device. Persistent
-storage, multiple identities, directory integration and additional authentication
-methods are TODO. See [implementation status and TODOs](IMPLEMENTATION.md) and
-[design and roadmap](DESIGN.md).
-
-## Tests and the first consumer
-
-Himmelblau's CI-only `blaud` executable is the first consumer of the server.
-It exercises the same protocol implementation through real PAM/NSS, broker and
-native SSO clients. `blaud` is currently built and run only in Himmelblau CI.
-
-The optional `test-support` feature adds fixture configuration, temporary PKI,
-fault injection and observation endpoints. Those helpers are separate from the
-server implementation and are absent from the normal build.
+See [implementation status](IMPLEMENTATION.md), the [source research and complete
+TODO proposal](docs/RESEARCH.md), and the original [design](DESIGN.md).
+Himmelblau's CI-only `blaud` remains the first consumer. Its optional `test-support`
+fixtures and observation endpoints are excluded from the normal build.
 
 ```sh
 cargo test --locked --no-default-features
 cargo test --locked --all-features
 cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo clippy --locked --all-targets --no-default-features -- -D warnings
 cargo fmt --all -- --check
 ```
 
+The [independent client test](tests/interop/README.md) runs published libhimmelblau
+over HTTPS in a disposable Linux runner; it does not use a Microsoft tenant.
