@@ -66,13 +66,31 @@ async fn main() -> Result<()> {
                     .and_then(|s| inspect_jwt(s).ok())
                     .map(|(_, p)| p["grant_type"].clone())
                     .unwrap_or(Value::Null);
+                let driver = req
+                    .headers
+                    .get("x-mittelblau-driver")
+                    .map(String::as_str)
+                    .unwrap_or_else(|| {
+                        let agent = req
+                            .headers
+                            .get("user-agent")
+                            .map(String::as_str)
+                            .unwrap_or("");
+                        if agent.contains("AADInternals") {
+                            "aadinternals"
+                        } else if agent.contains("mittelblau-roadtools-ci") {
+                            "roadtools"
+                        } else {
+                            "libhimmelblau"
+                        }
+                    });
                 let reply = server.dispatch(&req)?;
                 // Capture request shapes and outcomes, never bodies, bearer tokens,
                 // passwords, OTPs, assertions or query strings containing state.
                 writeln!(
                     capture,
                     "{}",
-                    json!({"scenario":scenario,"driver":req.headers.get("x-mittelblau-driver").map(String::as_str).unwrap_or("libhimmelblau"),"method":req.method,"path":sanitize_path(req.target.split('?').next().unwrap_or("")),"grant_type":form.get("grant_type"),"signed_grant":signed,"token_type":form.get("token_type"),"prt_protocol_version":form.get("prt_protocol_version"),"status":reply.status})
+                    json!({"scenario":scenario,"driver":driver,"method":req.method,"path":sanitize_path(req.target.split('?').next().unwrap_or("")),"grant_type":form.get("grant_type"),"signed_grant":signed,"token_type":form.get("token_type"),"prt_protocol_version":form.get("prt_protocol_version"),"status":reply.status})
                 )?;
                 capture.flush()?;
                 let mut response = tiny_http::Response::from_data(reply.body)

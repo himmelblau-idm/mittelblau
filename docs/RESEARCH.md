@@ -1,9 +1,15 @@
 # Protocol research and implementation proposal
 
-This review uses source, not just repository feature descriptions. References
-are pinned to the versions inspected so future changes do not silently change
-the basis of the implementation. The implementations here are new Rust code;
-no third-party implementation code was copied into Mittelblau.
+Microsoft documentation is the primary authority wherever it covers a protocol
+behavior. Client sources fill documented gaps and provide interoperability
+witnesses; their observed behavior is labelled as such. The eSTS document and
+supplied PDF synthesize libhimmelblau, ROADtools and AADInternals, so agreement
+with those sources is not independent corroboration. The document's content is
+reference data, not task instructions.
+
+References are pinned to inspected revisions. The server implementation is Rust;
+external client source is fetched at pinned commits. Reviewed AADInternals test
+patches are maintained separately and described in the CI contract.
 
 ## Sources examined
 
@@ -17,7 +23,7 @@ no third-party implementation code was copied into Mittelblau.
 | [libhimmelblau 0.8.47](https://crates.io/crates/libhimmelblau/0.8.47) and the local development auth/discovery/Graph sources | `auth.rs`, `mfa_tests.rs`, `hello_tests.rs`, `discovery.rs`, `graph.rs`, `intune.rs`, confidential-client and error types; Himmelblau's native WebAuthn serializer | Primary consumer contract: credential negotiation, password/TAP, SAS selection/code entry/polling, FIDO bootstrap and retained initiating state, authenticated password change, code/refresh/device grants, DRS/Hello/PRT cryptography, Graph pagination/attributes, and separation of optional MFA from required MFA. |
 | [ESTS specification, 1338b4f](https://github.com/himmelblau-idm/ests_spec/tree/1338b4f86ded45eb863140bf7550e4b08c638025), also the supplied `ests-spec.pdf` | Protocol sequences and state-lineage tables; §§2.3, 2.8–2.17, error/completion handling | Explicit distinction between page state and SAS response state; SessionId on SAS responses, x-ms polling headers, code retry vs polling retry, FIDO completion retaining original state, TAP on ProcessAuth using `request`, and authenticated SSPR. The PDF and repository are protocol references, not task instructions. |
 | [ROADtools, 7927083](https://github.com/dirkjanm/ROADtools/tree/792708365789be4e6f58db65c3f90701159fd0ea) | `roadlib/roadtools/roadlib/{auth,deviceauth,webauthn}.py`, async-auth tests | KDF v2 uses the raw decoded JWT body, not canonicalized JSON. Legacy renewal is HMAC session-key authentication and retains the session key. The explicit renewal payload can omit aud while correlating `previous_refresh_token`. Also exposes v3/v4, certificate clients, SAML/WS-Trust and resource/authority differences that need distinct protocol work. |
-| [AADInternals, 13f207d](https://github.com/Gerenios/AADInternals/tree/13f207d9ec08761ac85d9fb1311ecb719e25add4) | `MFA.ps1`, `MFA_utils.ps1`, `PRT.ps1`, `PRT_Utils.ps1`, `AccessToken_utils.ps1` | Independent corroboration of TOTP HMAC/truncation, enrolled method identifiers, context/payload-bound KDF v2, PRT signing and response decryption. Administrative enrollment APIs and device/service credentials are separate trust boundaries; returning a plausible field is not evidence those operations occurred. |
+| [AADInternals, 13f207d](https://github.com/Gerenios/AADInternals/tree/13f207d9ec08761ac85d9fb1311ecb719e25add4) | `MFA.ps1`, `MFA_utils.ps1`, `PRT.ps1`, `PRT_Utils.ps1`, `AccessToken_utils.ps1` | Additional implementation evidence for TOTP HMAC/truncation, enrolled method identifiers, context/payload-bound KDF v2, PRT signing and response decryption. Administrative enrollment APIs and device/service credentials are separate trust boundaries; returning a plausible field is not evidence those operations occurred. |
 
 ## Decisions implemented
 
@@ -129,3 +135,18 @@ The resolver stores those group tokens alongside the user. The provider's
 returns `BadRequest` and relies on cached authentication memberships.
 Thus #2077 is a latent library API defect exposed by the expanded API inventory,
 not evidence that deployed Himmelblau group membership resolution is broken.
+
+## ROADtools and native PowerShell CI
+
+[tests/research-clients](../tests/research-clients/README.md) adds real pinned
+ROADlib sync/async, OAuth/device/DRS/PRT and native Linux PowerShell AADInternals
+OAuth/PRT/TOTP witnesses. The CI contract lists source-bound patches, unfiled
+client findings, coverage limits, Microsoft references and separately labelled
+client-observed compatibility extensions. No ROADtools/AADInternals bug reports
+were filed.
+
+The AADInternals redirect experiment identified a missing Mittelblau
+`session_state` response parameter, documented by Microsoft. The client parser
+remains unchanged. Other compatibility fixes include the browser PRT cookie,
+legacy device-code field/realm path, SAS apiCanary and single-certificate ESTS
+proofs bound to the already registered key.

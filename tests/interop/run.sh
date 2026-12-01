@@ -26,6 +26,11 @@ cleanup() {
   rm -f "$anchor"
   "${trust[@]}" >/dev/null 2>&1 || true
   if [[ -n $report_dir && -f $fixture/pki/requests.jsonl ]]; then mkdir -p "$report_dir"; cp "$fixture/pki/requests.jsonl" "$report_dir/$scenario.jsonl"; fi
+  if [[ -n $report_dir ]]; then
+    for report in roadtools-outcomes.json aadinternals-outcomes.json; do
+      if [[ -f $fixture/pki/$report ]]; then mkdir -p "$report_dir"; cp "$fixture/pki/$report" "$report_dir/$report"; fi
+    done
+  fi
   rm -rf "$fixture"
 }
 trap cleanup EXIT
@@ -44,4 +49,9 @@ for ((attempt=0; attempt<100; attempt++)); do
   sleep 0.2
 done
 if [[ $ready != true ]]; then cat "$fixture/server.log" >&2; exit 1; fi
-if ! "$binary" client "$fixture/pki" "$scenario"; then cat "$fixture/server.log" >&2; exit 1; fi
+if (( $# > 2 )); then
+  shift 2
+  if ! "$@" "$fixture/pki" "$scenario"; then cat "$fixture/server.log" >&2; exit 1; fi
+else
+  if ! "$binary" client "$fixture/pki" "$scenario"; then cat "$fixture/server.log" >&2; exit 1; fi
+fi

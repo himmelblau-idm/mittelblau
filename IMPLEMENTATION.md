@@ -46,6 +46,11 @@ an explicit decision; the informational verification page is not a standalone
 browser login/consent application. The embedding application supplies that UI.
 Pending/slow_down/denied/expired/single-use behavior is enforced.
 
+Authorization code responses include an opaque GUID `session_state`, separate
+from client `state`, stored with the authorization grant. This response metadata
+does not implement OIDC session checking or logout. PRT browser cookies use the
+same signature/nonce/assurance checks as the corresponding header; conflicts fail.
+
 OIDC discovery, JWKS, user-info, instance discovery and managed-user realm
 responses support client setup. Application tokens contain roles rather than
 user scopes; only registered delegated grants authorize the implemented Graph
@@ -97,7 +102,13 @@ key rotation, directory partition isolation and the original CI contracts.
 HTTPS. CI uses loopback-only networking and requires runtime witnesses for all
 60 inventoried HTTP call sites, distinguishing actual client requests from
 labelled rejection probes for blocked private continuations. See its README
-for precise coverage limits and the known client group-collection decoding bug.
+for precise coverage limits and the scoped client workarounds.
+
+`tests/research-clients` additionally runs pinned unmodified ROADtools and native
+PowerShell AADInternals OAuth/PRT/TOTP cases over the same HTTPS fixture. Reviewed
+AADInternals compatibility patches and unfiled client findings are documented
+there. Microsoft documentation governs covered behavior; the eSTS synthesis and
+client source are labelled observations where public documentation has gaps.
 
 The complete TODO audit and implementation proposal are in
 [docs/RESEARCH.md](docs/RESEARCH.md). Unfinished work includes automatic multi-user

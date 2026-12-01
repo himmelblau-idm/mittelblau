@@ -116,6 +116,33 @@ pub fn inspect_jwt(compact: &str) -> Result<(Value, Value)> {
 }
 
 pub fn verify_rsa(compact: &str, key: &PKey<Public>) -> Result<Value> {
+    let (header, payload) = inspect_jwt(compact)?;
+    if let Some(certificate) = header.get("x5c").and_then(Value::as_str) {
+        // Legacy ESTS device requests (including ROADtools) send a single
+        // certificate string. JOSE's normal array form continues through the
+        // shared verifier below. Never use this header as a new trust anchor.
+        ensure!(header["alg"] == "RS256", "RSA proof requires RS256");
+        ensure!(
+            header.get("crit").is_none() && header.get("b64").is_none(),
+            "unsupported JWS extension"
+        );
+        let certificate = openssl::x509::X509::from_der(&unb64(certificate)?)?;
+        ensure!(
+            certificate.public_key()?.public_eq(key),
+            "certificate does not match the registered key"
+        );
+        let (input, signature) = compact
+            .rsplit_once('.')
+            .ok_or_else(|| anyhow::anyhow!("invalid JWT"))?;
+        let mut verifier =
+            openssl::sign::Verifier::new(openssl::hash::MessageDigest::sha256(), key)?;
+        verifier.set_rsa_padding(openssl::rsa::Padding::PKCS1)?;
+        ensure!(
+            verifier.verify_oneshot(&unurl64(signature)?, input.as_bytes())?,
+            "invalid RSA signature"
+        );
+        return Ok(payload);
+    }
     let verifier = JwsRs256Verifier::from_rs256_der(&key.public_key_to_der()?)?;
     Ok(verifier
         .verify(&JwsCompact::from_str(compact)?)?
@@ -338,5 +365,48 @@ mod kdf_v2_tests {
     }
     fn json_header(version: u64, ctx: &[u8]) -> Value {
         serde_json::json!({"alg":"HS256","kdf_ver":version,"ctx":b64(ctx)})
+    }
+}
+
+#[cfg(test)]
+mod legacy_certificate_proof_tests {
+    use super::*;
+    #[test]
+    fn legacy_single_certificate_header_keeps_registered_key_and_signature_binding() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        crate::test_support::make_pki(directory.path())?;
+        let certificate =
+            openssl::x509::X509::from_pem(&std::fs::read(directory.path().join("server.pem"))?)?;
+        let key = PKey::private_key_from_pem(&std::fs::read(directory.path().join("server.key"))?)?;
+        let public = certificate.public_key()?;
+        let header = serde_json::json!({"alg":"RS256","x5c":b64(&certificate.to_der()?)});
+        let sign = |header: &Value, body: &[u8]| -> Result<String> {
+            let input = format!("{}.{}", url64(&serde_json::to_vec(header)?), url64(body));
+            let mut signer =
+                openssl::sign::Signer::new(openssl::hash::MessageDigest::sha256(), &key)?;
+            let signature = signer.sign_oneshot_to_vec(input.as_bytes())?;
+            Ok(format!("{input}.{}", url64(&signature)))
+        };
+        let compact = sign(&header, br#"{"nonce":"bound"}"#)?;
+        assert_eq!(verify_rsa(&compact, &public)?["nonce"], "bound");
+        let wrong = certificate_key()?;
+        let wrong = PKey::public_key_from_der(&wrong.public_key_to_der()?)?;
+        assert!(verify_rsa(&compact, &wrong).is_err());
+        let (input, signature) = compact.rsplit_once('.').unwrap();
+        let (head, _) = input.split_once('.').unwrap();
+        let tampered = format!("{head}.{}.{signature}", url64(br#"{"nonce":"other"}"#));
+        assert!(verify_rsa(&tampered, &public).is_err());
+        for extension in [
+            serde_json::json!({"crit":["custom"]}),
+            serde_json::json!({"b64":false}),
+            serde_json::json!({"alg":"HS256"}),
+        ] {
+            let mut header = header.clone();
+            for (name, value) in extension.as_object().unwrap() {
+                header[name] = value.clone();
+            }
+            assert!(verify_rsa(&sign(&header, br#"{}"#)?, &public).is_err());
+        }
+        Ok(())
     }
 }

@@ -1,0 +1,33 @@
+--- a/MFA_utils.ps1
++++ b/MFA_utils.ps1
+@@ -49,7 +49,7 @@
+             $TimeStep = 30 # Can't be zero, so default to 30 seconds
+         }
+         
+-        $Seconds = ($Seconds + $TimeShift) / $TimeStep
++        $Seconds = [Math]::Floor(($Seconds + $TimeShift) / $TimeStep)
+         
+ 
+         [byte[]]$timeBytes = @( 0,0,0,0, # Integer has only 4 bytes so the first four are zeros
+--- a/MFA.ps1
++++ b/MFA.ps1
+@@ -743,7 +743,7 @@
+         $now = [int]((Get-Date).ToUniversalTime() -$epoch).TotalSeconds
+ 
+         # Generate the OTP
+-        $OTP = Generate-tOTP -SecretKey $SecretKey -Seconds $now -TimeShift -15
++        $OTP = Generate-tOTP -SecretKey $SecretKey -Seconds $now
+ 
+         # Copy to clipboard
+         if($Clipboard)
+--- a/PRT_Utils.ps1
++++ b/PRT_Utils.ps1
+@@ -333,7 +333,7 @@
+             }
+ 
+         # First, make the request to get the authorisation code (tries to redirect so throws an error)
+-        $response = Invoke-WebRequest -UseBasicParsing -Uri $url -Headers $headers -MaximumRedirection 0 -ErrorAction SilentlyContinue
++        $response = Invoke-WebRequest2 -Uri $url -Headers $headers -MaximumRedirection 0 -ErrorAction SilentlyContinue
+ 
+         $config = Parse-LoginMicrosoftOnlineComConfig -Body $response
+         if($config.sErrorCode)

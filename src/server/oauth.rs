@@ -260,9 +260,18 @@ impl EntraServer {
         if self.oauth.clients.contains_key(id) {
             self.authenticate_confidential(form)?;
         }
-        let hash = url64(&openssl::sha::sha256(
-            parameter(form, "device_code")?.as_bytes(),
-        ));
+        // The v1 Entra device flow predates RFC 8628 and calls this field `code`.
+        // Both names retain the same client binding, polling and expiry checks.
+        require(
+            !matches!((form.get("device_code"), form.get("code")), (Some(a), Some(b)) if a != b),
+            Failure::InvalidGrant,
+            "conflicting device codes",
+        )?;
+        let code = form
+            .get("device_code")
+            .or_else(|| form.get("code"))
+            .ok_or_else(|| reject(Failure::InvalidGrant, "missing device code"))?;
+        let hash = url64(&openssl::sha::sha256(code.as_bytes()));
         let time = self.time()?;
         let device = self
             .oauth
@@ -346,9 +355,13 @@ impl EntraServer {
             ("GET", p) if p.ends_with("/discovery/instance") => Reply::json(
                 json!({"tenant_discovery_endpoint":format!("https://{}/{}/v2.0/.well-known/openid-configuration",self.config.hosts[0],self.config.tenant),"metadata":[{"preferred_network":self.config.hosts[0],"preferred_cache":self.config.hosts[0],"aliases":[self.config.hosts[0]]}]}),
             )?,
-            ("GET", p) if p.contains("/userrealm/") || p.ends_with("/UserRealm") => Reply::json(
-                json!({"NameSpaceType":"Managed","account_type":"Managed","DomainName":self.config.domain,"cloud_instance_name":self.config.hosts[0],"federation_protocol":"None"}),
-            )?,
+            ("GET", p)
+                if p.to_ascii_lowercase().contains("/userrealm/") || p.ends_with("/UserRealm") =>
+            {
+                Reply::json(
+                    json!({"NameSpaceType":"Managed","account_type":"Managed","DomainName":self.config.domain,"cloud_instance_name":self.config.hosts[0],"federation_protocol":"None"}),
+                )?
+            }
             ("GET", p) if p.ends_with("/openid/userinfo") => {
                 self.bearer_grant(request)?;
                 Reply::json(

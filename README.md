@@ -35,3 +35,8 @@ cargo fmt --all -- --check
 
 The [independent client test](tests/interop/README.md) runs published libhimmelblau
 over HTTPS in a disposable Linux runner; it does not use a Microsoft tenant.
+
+Additional [ROADtools and native PowerShell AADInternals CI](tests/research-clients/README.md)
+checks OAuth, device enrollment, PRT renewal/cookies and TOTP over real local TLS,
+with pinned source/dependencies, loopback-only execution and sanitized evidence.
+Client findings and reviewed AADInternals patches are documented separately.

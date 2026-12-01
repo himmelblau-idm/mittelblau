@@ -453,7 +453,12 @@ impl EntraServer {
         self.record_login(valid)?;
         Ok(valid)
     }
-    pub(super) fn auth_config_reply(&self, value: Value) -> Result<Reply> {
+    pub(super) fn auth_config_reply(&self, mut value: Value) -> Result<Reply> {
+        if value.get("apiCanary").is_none()
+            && let Some(canary) = value.get("canary").cloned()
+        {
+            value["apiCanary"] = canary;
+        }
         // Escape '<' so configured labels cannot terminate the script element.
         Ok(Reply::text(
             format!(

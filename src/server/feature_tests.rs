@@ -635,7 +635,20 @@ fn device_code_pending_slowdown_binding_approval_denial_expiry_and_replay() -> R
         )
     };
     assert_eq!(server.dispatch(&poll("client"))?.status, 400);
-    let pending: Value = serde_json::from_slice(&server.dispatch(&poll("ci"))?.body)?;
+    let legacy = |client: &str, extra: bool| {
+        let mut values = vec![
+            ("client_id", client),
+            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+            ("code", start["device_code"].as_str().unwrap()),
+        ];
+        if extra {
+            values.push(("device_code", "conflicting-code"));
+        }
+        form("/Common/oauth2/token", &values)
+    };
+    assert_eq!(server.dispatch(&legacy("client", false))?.status, 400);
+    assert_eq!(server.dispatch(&legacy("ci", true))?.status, 400);
+    let pending: Value = serde_json::from_slice(&server.dispatch(&legacy("ci", false))?.body)?;
     assert_eq!(pending["error"], "authorization_pending");
     let fast: Value = serde_json::from_slice(&server.dispatch(&poll("ci"))?.body)?;
     assert_eq!(fast["error"], "slow_down");
@@ -885,5 +898,65 @@ fn directory_partitions_never_share_tokens_or_login_state() -> Result<()> {
     );
     assert_eq!(directory.dispatch(&a, &req)?.status, 200);
     assert_eq!(directory.dispatch(&b, &req)?.status, 401);
+    Ok(())
+}
+
+#[test]
+fn authorization_session_state_is_returned_without_inventing_client_state() -> Result<()> {
+    let (_directory, mut server, _time) = backend()?;
+    let selection = Selection {
+        client: "ci".into(),
+        redirect: "https://example.test/callback".into(),
+        resource: GRAPH.into(),
+        ..Default::default()
+    };
+    let url = Url::parse(&server.code(selection.clone())?)?;
+    let query: HashMap<_, _> = url.query_pairs().into_owned().collect();
+    assert!(query.contains_key("code"));
+    assert!(!query.contains_key("state"));
+    let session = &query["session_state"];
+    assert_eq!(session.len(), 36);
+    assert_eq!(&session[14..15], "4");
+    assert!(matches!(&session[19..20], "8" | "9" | "a" | "b"));
+    assert_eq!(session.chars().filter(|c| *c == '-').count(), 4);
+    let code = server.codes.get(&query["code"]).unwrap();
+    assert_eq!(
+        code.selection.session_state.as_deref(),
+        Some(session.as_str())
+    );
+    let mut selection = selection;
+    selection.state = Some("client state & reserved=characters".into());
+    let url = Url::parse(&server.code(selection)?)?;
+    let next: HashMap<_, _> = url.query_pairs().into_owned().collect();
+    assert_eq!(next["state"], "client state & reserved=characters");
+    assert_ne!(next["session_state"], *session);
+    Ok(())
+}
+
+#[test]
+fn browser_prt_cookies_cannot_be_ignored_or_conflict_with_headers() -> Result<()> {
+    let (_directory, mut server, _time) = backend()?;
+    let mut url = Url::parse("https://login.microsoftonline.com/common/oauth2/authorize")?;
+    url.query_pairs_mut().extend_pairs([
+        ("client_id", "ci"),
+        ("response_type", "code"),
+        ("redirect_uri", "https://example.test/callback"),
+    ]);
+    let mut req = request("GET", &url[url::Position::BeforePath..], Value::Null);
+    req.headers.insert(
+        "cookie".into(),
+        "x-ms-RefreshTokenCredential=invalid".into(),
+    );
+    let reply = server.dispatch(&req)?;
+    assert!(reply.status >= 400, "invalid browser proof was ignored");
+    req.headers
+        .insert("x-ms-refreshtokencredential".into(), "conflicting".into());
+    assert_eq!(server.dispatch(&req)?.status, 400);
+    req.headers.remove("x-ms-refreshtokencredential");
+    req.headers.insert(
+        "cookie".into(),
+        "x-ms-RefreshTokenCredential=a; x-ms-RefreshTokenCredential=b".into(),
+    );
+    assert_eq!(server.dispatch(&req)?.status, 400);
     Ok(())
 }

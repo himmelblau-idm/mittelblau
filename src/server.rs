@@ -324,6 +324,8 @@ struct Selection {
     scope: String,
     client: String,
     state: Option<String>,
+    #[serde(default)]
+    session_state: Option<String>,
     nonce: Option<String>,
     challenge: Option<String>,
     challenge_method: Option<String>,
@@ -386,6 +388,7 @@ impl Selection {
             force_mfa: query.get("amr_values").is_some_and(|v| v.contains("mfa")),
             redirect: parameter(query, "redirect_uri")?.to_string(),
             state: query.get("state").cloned(),
+            session_state: None,
             nonce: query.get("nonce").cloned(),
             challenge: query.get("code_challenge").cloned(),
             challenge_method: query.get("code_challenge_method").cloned(),
@@ -764,7 +767,7 @@ impl EntraServer {
             "client_info":url64(&serde_json::to_vec(&json!({"uid":self.config.oid,"utid":self.config.tenant}))?)}),
         )
     }
-    fn code(&mut self, selection: Selection) -> Result<String> {
+    fn code(&mut self, mut selection: Selection) -> Result<String> {
         self.validate_authorization(&selection)?;
         let code = handle()?;
         let mut url = Url::parse(&selection.redirect)?;
@@ -772,6 +775,28 @@ impl EntraServer {
         if let Some(state) = &selection.state {
             url.query_pairs_mut().append_pair("state", state);
         }
+        // Entra includes a session_state even when the client omitted state.
+        // This identifies this authorization session; check-session/logout
+        // endpoints remain separate, unsupported integrations.
+        let session_state = if let Some(value) = &selection.session_state {
+            value.clone()
+        } else {
+            let mut bytes = random::<16>()?;
+            bytes[6] = (bytes[6] & 0x0f) | 0x40;
+            bytes[8] = (bytes[8] & 0x3f) | 0x80;
+            let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+            format!(
+                "{}-{}-{}-{}-{}",
+                &hex[..8],
+                &hex[8..12],
+                &hex[12..16],
+                &hex[16..20],
+                &hex[20..]
+            )
+        };
+        url.query_pairs_mut()
+            .append_pair("session_state", &session_state);
+        selection.session_state = Some(session_state);
         self.codes.insert(
             code,
             Grant {
@@ -889,7 +914,8 @@ impl EntraServer {
         }) {
             let tenant = segments.get(1).copied().unwrap_or("");
             require(
-                matches!(tenant, "common" | "organizations")
+                (tenant.eq_ignore_ascii_case("common")
+                    || tenant.eq_ignore_ascii_case("organizations"))
                     || tenant == self.config.tenant
                     || tenant == self.config.domain,
                 Failure::NotFound,
@@ -971,7 +997,32 @@ impl EntraServer {
                         "PKCE method requires a challenge",
                     )?;
                 }
-                if let Some(proof) = request.headers.get("x-ms-refreshtokencredential") {
+                let cookie_proofs: Vec<_> = request
+                    .headers
+                    .get("cookie")
+                    .map(String::as_str)
+                    .unwrap_or("")
+                    .split(';')
+                    .filter_map(|cookie| cookie.trim().split_once('='))
+                    .filter(|(name, _)| name.eq_ignore_ascii_case("x-ms-refreshtokencredential"))
+                    .map(|(_, value)| value)
+                    .collect();
+                require(
+                    cookie_proofs.len() <= 1,
+                    Failure::InvalidRequest,
+                    "ambiguous PRT cookies",
+                )?;
+                let cookie_proof = cookie_proofs.first().copied();
+                let header_proof = request
+                    .headers
+                    .get("x-ms-refreshtokencredential")
+                    .map(String::as_str);
+                require(
+                    !matches!((header_proof, cookie_proof), (Some(header), Some(cookie)) if header != cookie),
+                    Failure::InvalidRequest,
+                    "conflicting PRT credentials",
+                )?;
+                if let Some(proof) = header_proof.or(cookie_proof) {
                     let payload = self.proof(proof, Proof::Session)?;
                     selection.amr = self
                         .prts
