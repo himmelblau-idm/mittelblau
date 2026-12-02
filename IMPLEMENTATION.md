@@ -1,122 +1,126 @@
-# Entra ID-compatible server implementation
+# Implementation status
 
-`server::EntraServer` is Mittelblau's Entra ID-compatible implementation. The
-initial subset implements TAP login, federation discovery, login HTML and
-credential-type negotiation, authorization-code/refresh-token exchanges,
-registration discovery, CSR-based device registration, Hello key registration,
-challenge nonces, device-signed PRT issuance, PRT-backed authorization, PRT v3
-access tokens, and the Graph user/group responses used by Himmelblau.
+Mittelblau exposes one Entra-compatible implementation through `server::EntraServer`.
+Default and all-feature builds expose the same protocol behavior. The separate
+`tests/test-server` crate owns fixture credentials, fault injection and control
+endpoints and consumes only public APIs. `test-support` is a compatibility no-op.
+Existing TAP/device/Hello/PRT CI paths exercise that shared implementation.
 
-`ServerConfig` supplies identity and hostname configuration. The initial model
-supports one tenant, principal and device with in-memory state. These are current
-implementation limits, to be extended in this same server implementation.
+## Authentication
 
-## API and cryptography
+`server::authentication::AuthenticationPolicy` configures local PBKDF2 password
+verifiers, RFC 6238 six-digit SHA-1 TOTP, scheduled/expiring/single-use TAPs,
+trusted enrolled WebAuthn keys, delivery methods and required MFA. Default policy
+preserves the original configured TAP for compatibility. Set `legacy_tap: false`
+for password/MFA deployments. Set `tap_passwordless: false` to permit TAP only
+after primary password verification. An empty ServerConfig TAP cannot authenticate.
 
-`EntraServer::dispatch` processes transport-independent requests; `server::serve`
-exposes HTTPS. Both are normal library APIs, available without feature flags.
-The caller supplies CA/TLS material and `ServerConfig`.
+Password sign-in supports the libhimmelblau/ESTS `$Config` contract. Required MFA
+advertises enrolled methods and uses BeginAuth/EndAuth/ProcessAuth. TOTP and
+out-of-band SMS/email codes have bounded attempts; voice approvals use polling.
+`ConsolidatedTelephony` completes as `OneWaySMS`. Challenge state expires and is
+bound to context, canary, session and method. TOTP replay counters, account
+cooldowns, delivery limits and challenge state survive snapshots. Microsoft
+Authenticator push and Remote NGC are not advertised or implemented.
 
-- Kanidm's `crypto-glue` generates RSA keys and derives MS-OAPXBC session keys
-  using SP800-108.
-- Kanidm's `compact_jwt` signs and verifies JWTs, wraps PRT session keys with
-  RSA-OAEP/A256GCM, and encrypts/authenticates PRT v3 responses with `dir/A256GCM`.
-- OpenSSL handles X.509 CSR/certificate and HTTPS operations. Device certificates
-  bind the submitted CSR public key. Hello proofs use the registered Hello key;
-  PRT session secrets are encrypted to the registered transport key.
-- Challenges and authorization codes expire after five minutes and are consumed once. Issued bearer tokens,
-  proof algorithm types, token audience/client binding, Hello assertions, and
-  PRT v3 issuer/audience/validity are checked by the implemented protocol paths.
+FIDO bootstrap preserves the initiating page state. Assertion verification checks
+P-256/RSA signatures, origin/RP, challenge, presence/verification, optional user
+handle and counter. Enrollment is a trusted embedding API, not an unauthenticated
+key-registration endpoint. Passwordless possession without UV is not reported
+as MFA. Local authenticated password change implements SSPR begin/poll/confirm;
+it invalidates outstanding sign-in grants. Directory password changes need the
+external directory's own integration.
 
-## TODO
+`DeliveryProvider`, `CredentialProvider` and `FederationProvider` attach real
+integrations. Federation trust verification (signature, issuer, audience,
+conditions, replay and context) belongs to the configured trust adapter; no
+built-in SAML signature validator is claimed. Delivery destinations are masked
+in public method descriptions. Providers must enforce their own deadlines.
 
-Unimplemented routes/grants currently return errors; their implementation is TODO:
+## OAuth, directory and Graph
 
-- Persistent server state and signing-key management/rotation.
-- Multiple tenants, principals and devices; directory/credential-provider integration.
-- Full TAP lifecycle, expiration and management APIs.
-- Password, device-code, Authenticator, FIDO and federated authentication.
-- Remaining OAuth/OIDC discovery, policy/consent and Graph operations.
-- PRT renewal, Intune, Kerberos and device attestation.
+The server implements code/PKCE S256, client-bound refresh, password grants that
+refuse interactive MFA/password-change bypass, application client credentials
+with separately registered roles, RFC 8628 device authorization and revocation.
+Device-code approval requires a separately authenticated issued user bearer and
+an explicit decision; the informational verification page is not a standalone
+browser login/consent application. The embedding application supplies that UI.
+Pending/slow_down/denied/expired/single-use behavior is enforced.
 
-These limitations do not define a separate mock protocol. New behavior belongs
-in the same Entra-compatible implementation.
+Authorization code responses include an opaque GUID `session_state`, separate
+from client `state`, stored with the authorization grant. This response metadata
+does not implement OIDC session checking or logout. PRT browser cookies use the
+same signature/nonce/assurance checks as the corresponding header; conflicts fail.
 
-## Test support
+OIDC discovery, JWKS, user-info, instance discovery and managed-user realm
+responses support client setup. Application tokens contain roles rather than
+user scopes; only registered delegated grants authorize the implemented Graph
+and DRS routes. Delegated permissions and actual authentication assurance are
+preserved in issued artifacts. New consent does not enlarge old bearers.
 
-Himmelblau owns the CI-only `blaud` executable and service. It consumes this server
-with `test-support` enabled. `test_support` provides the synthetic identity,
-temporary CA/TLS material, fixture metadata, fault injection (`/__control`),
-bounded events (`/__events`) and cookie verification (`/__cookie`) used by that harness.
-The normal build excludes these interfaces and fixture credentials.
+Graph supports the original user/memberOf responses and pagination, user/group
+collections within the selected partition, group lookup/displayName filter,
+selected beta user attributes and permission-gated TAP create/list/delete.
+Remaining Graph paths fail closed. These are not complete Graph/SCIM APIs.
 
-Tests cover default server configuration, exclusion of test endpoints, real
-JWT/JWE operations, an independently calculated KDF vector, independent OpenSSL
-RSA-OAEP/GCM decryption, tampering and algorithm confusion, cookie nonce binding,
-single-use artifacts and token audiences. Both the normal build and the build
-with test support are tested in CI. Himmelblau tests the protocol implementation
-through installed PAM/NSS, broker and native SSO components.
+`directory::DirectoryServer` holds isolated tenant/principal/device partitions.
+The embedding directory must resolve the partition before dispatch. The simple
+`serve` convenience function still serves one configured principal/device and
+does not install new authentication policies. `serve_with_backend` accepts a
+configured EntraServer with its providers and restored state; embedders may also
+dispatch from their own transport.
 
+## Cryptography and durability
 
-## Protocol checks added for CI
+Kanidm `compact_jwt`/`crypto-glue` implement RSA JWT signing, session-key wrapping,
+MS-OAPXBC KDF and authenticated JWE. OpenSSL supplies X.509/TLS and credential
+primitives. KDF v2 verifies using SHA256(ctx || raw decoded JWT payload), rejecting
+unknown KDF versions. Legacy HMAC-authenticated PRT renewal uses the observed TLS-protected CBC
+response framing (historically labelled A256GCM with an empty tag). V3 remains
+authenticated GCM. Renewal preserves the session
+key and assurance, binds the broker identity/nonce, and encrypts its response.
 
-- OAuth state is echoed on TAP redirects; OIDC nonce is carried into ID tokens.
-  Advertised PKCE uses S256 and requires the matching verifier at redemption.
-- Issued bearer tokens carry an enforced audience and one-hour expiry. Graph
-  tokens cannot authorize device registration, and DRS tokens cannot read Graph.
-- Refresh grants retain their client binding and expire after one day in this
-  initial implementation. Successful redemption issues a replacement without
-  revoking the old token, matching Entra reuse behavior. Each requested resource/scope must be consented in the configured client policy.
-  First-party client-family refresh behavior remains TODO.
-- Login sessions, challenges, authorization codes and PRTs have enforced expiry;
-  `EntraServer::with_clock` allows deterministic expiry tests without sleeping.
-- RSA device/Hello proofs and HMAC session proofs have distinct expected types.
-  An absent registered key cannot fall back to accepting a session proof.
-- Group membership supports pagination. Configuration supplies additional groups
-  and a page size; the CI fixture places its allowed group on the second page.
-- Dispatch returns HTTP errors for unsupported paths/grants and Graph bearer
-  rejection. Test event file writes are bounded and nonfatal, and are compiled
-  out of the normal build. Disconnected request bodies do not stop the listener.
-- Generated X.509 chains include key identifiers and are checked using OpenSSL's
-  strict verification mode.
+`enable_persistence(path, key)` opts into an AES-256-GCM encrypted snapshot,
+including private signing material, credentials, replay state and grants.
+Snapshots bind to ServerConfig, write through private temporary files, fsync and
+atomic rename, and authenticate before restore. Wrong keys/configurations and
+corruption fail closed. A dispatch storage failure stops further dispatch.
 
-Client registrations and consent are configured in memory; registration/consent
-management APIs, signing-key discovery/rotation, and durable state remain TODO.
+Snapshots require a private local directory and a single writer. The embedding
+application owns the 256-bit encryption key; do not store it alongside the
+snapshot. Snapshot rollback is outside this storage model. Call `checkpoint()`
+after trusted configuration/enrollment APIs outside dispatch. Attach runtime
+providers and configure current policy **before** restoring. Current explicit
+policy/providers win; matching credential replay counters retain their high-water
+marks and prior grants are revoked. Provider-dependent snapshots refuse restore
+without those adapters. Version 2 snapshots intentionally reject the earlier
+experimental format. Read-only requests do not rewrite an unchanged snapshot.
+See [embedding and restore ownership](docs/EMBEDDING.md). `rotate_signing_key()` commits the new private key and
+retained public keys together; old JWKS remain for previously issued tokens.
 
-## Review hardening
+## Validation and TODO scope
 
-`ServerConfig.clients` lists registered public clients. Each `ClientConfig`
-contains exact redirect URIs, API audiences and consented delegated permissions,
-and whether that client may bootstrap a PRT. Authorization requests validate
-client, redirect, and consent before creating a session. Code redemption requires
-the original redirect and client. PKCE accepts S256 with RFC 7636 challenge and
-verifier syntax; legacy flows that do not advertise PKCE remain supported.
+Unit/protocol tests cover cryptographic vectors, actual signed WebAuthn
+assertions, state tampering, MFA retries/replay/limits, assurance propagation,
+TAP lifecycle/permissions, device grants, password change, snapshot corruption,
+key rotation, directory partition isolation and the original CI contracts.
+`tests/interop` runs 15 scenarios with published unmodified libhimmelblau over
+HTTPS. CI uses loopback-only networking and requires runtime witnesses for all
+60 inventoried HTTP call sites, distinguishing actual client requests from
+labelled rejection probes for blocked private continuations. See its README
+for precise coverage limits and the scoped client workarounds.
 
-Refreshes may target another consented resource, but cannot invent consent or
-switch clients. Omitting `scope` and `resource` keeps the original grant. A
-new `scope` replaces it. A new `resource` without a new `scope` keeps a scope
-that already targets that resource; a scope qualified for a different audience
-is dropped, and the token uses the consented permissions of the requested
-resource. Sending both rejects a qualified scope whose audience disagrees with
-`resource`. The token response `scope` lists the granted permissions, plus any
-requested OpenID scopes, rather than echoing the raw request. Non-v3 PRT
-bootstrap additionally requires the original client's DRS refresh grant and
-explicit PRT permission. Graph and enrollment endpoints enforce
-resource-specific delegated permissions as well as audience and expiry.
+`tests/research-clients` additionally runs pinned unmodified ROADtools and native
+PowerShell AADInternals OAuth/PRT/TOTP cases over the same HTTPS fixture. Reviewed
+AADInternals compatibility patches and unfiled client findings are documented
+there. Microsoft documentation governs covered behavior; the eSTS synthesis and
+client source are labelled observations where public documentation has gaps.
 
-HTTP status and OAuth or Graph error codes are chosen from a typed protocol
-error. Rewording a diagnostic does not change the wire response. Errors that
-are not protocol failures, such as a malformed body, remain HTTP 400.
-Unknown Graph routes require a Graph bearer first, so a missing token is 401.
-
-Login sessions and `srv_challenge` nonces expire after five minutes and are
-also capped at 1024 outstanding entries. Other artifacts keep their existing
-TTLs.
-
-Four request workers read bodies before taking the shared state lock. One
-stalled body blocks only its worker. Four stalled bodies fill the pool and
-block further clients until one read finishes or the client disconnects.
-tiny_http does not expose the accepted socket, so this transport has no
-per-connection read deadline. Body, response and diagnostic failures on a
-worker are isolated to that request. Production transport hardening beyond
-the current HTTPS implementation remains follow-up work.
+The complete TODO audit and implementation proposal are in
+[docs/RESEARCH.md](docs/RESEARCH.md). Unfinished work includes automatic multi-user
+HTTP routing, shared directory/multi-device credential state, transactional
+multi-process persistence, full Graph/SCIM/consent administration, client families,
+WebAuthn registration/attestation, built-in signed federation, full PRT v3/v4 and
+PoP/OBO, Intune/MDM, Kerberos/KDC, TPM attestation and production transport deadlines.
+These remain real integrations to implement; this change does not claim to
+complete them or silently return simulated success.

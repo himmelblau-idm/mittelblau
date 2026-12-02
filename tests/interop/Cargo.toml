@@ -1,0 +1,24 @@
+[package]
+name = "mittelblau-client-interop"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+mittelblau = { path = "../..", default-features = false }
+mittelblau-test-server = { path = "../test-server" }
+# Enable broker as Himmelblau does; also avoids upstream no-broker issue #2078.
+libhimmelblau = { version = "=0.8.47", default-features = false, features = ["broker", "mfa_method_selection", "changepassword", "optional_mfa", "on_behalf_of", "pop_support", "redirect_uri", "intune_portal_vers_selection"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+openssl = "0.10"
+serde_json = "1"
+tiny_http = { version = "0.12", features = ["ssl-openssl"] }
+
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+url = "2"
+reqwest = { version = "0.13", features = ["json", "form"] }
+kanidm-hsm-crypto = "0.4"

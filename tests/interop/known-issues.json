@@ -1,0 +1,27 @@
+[
+  {
+    "id": "LH-GRAPH-COLLECTION",
+    "component": "libhimmelblau",
+    "version": "0.8.47",
+    "scenario": "broker",
+    "summary": "Graph::request_group decodes a collection as a single GroupObject",
+    "report": "../../docs/bugs/libhimmelblau-graph-request-group.md",
+    "upstream_tracker": "https://github.com/himmelblau-idm/himmelblau/issues",
+    "upstream_issue": "https://github.com/himmelblau-idm/himmelblau/issues/2077",
+    "filing_status": "filed",
+    "ci_policy": "narrow-error-workaround",
+    "application_impact": "No callers in Himmelblau main 1644640b0407c1700977d313c9d081d6fdd664c1; normal memberships use request_user_groups_by_user_id",
+    "workaround": "Accept only InvalidJson containing missing field `displayName` from request_group; independently validate the collection and fail all other errors"
+  },
+  {
+    "id": "LH-NO-BROKER-BUILD",
+    "component": "libhimmelblau",
+    "version": "0.8.47",
+    "scenario": "build-configuration",
+    "summary": "Public-client-only configuration does not compile",
+    "upstream_issue": "https://github.com/himmelblau-idm/himmelblau/issues/2078",
+    "filing_status": "filed",
+    "ci_policy": "broker-feature-workaround",
+    "workaround": "Enable broker for the full interop suite, matching Himmelblau; do not compile an unrelated no-broker consumer"
+  }
+]

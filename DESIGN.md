@@ -105,3 +105,13 @@ The combination of Himmelblau, the enterprise auth layer, and `blaud` positions 
 3. Define initial integration points with Kanidm (API contracts, user/device schema extensions).
 4. Begin scaffolding for `blaud`, targeting Samba and Windows Server integration.
 5. Publish a roadmap and RFC-style documentation for public discussion and feedback.
+
+
+## Implementation follow-through
+
+The shared server now has local MFA, directory/delivery/federation adapter
+boundaries, isolated identity/device partitions and optional encrypted snapshots.
+The complete audit mapping this design and every current TODO to implemented
+behavior and required follow-up is in [docs/RESEARCH.md](docs/RESEARCH.md).
+Kanidm/Samba adapters, a production bridge daemon, KDC/MDM and attestation remain
+separate integration work; their success is not simulated by the shared library.

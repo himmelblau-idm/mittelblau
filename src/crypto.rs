@@ -116,6 +116,33 @@ pub fn inspect_jwt(compact: &str) -> Result<(Value, Value)> {
 }
 
 pub fn verify_rsa(compact: &str, key: &PKey<Public>) -> Result<Value> {
+    let (header, payload) = inspect_jwt(compact)?;
+    if let Some(certificate) = header.get("x5c").and_then(Value::as_str) {
+        // Legacy ESTS device requests (including ROADtools) send a single
+        // certificate string. JOSE's normal array form continues through the
+        // shared verifier below. Never use this header as a new trust anchor.
+        ensure!(header["alg"] == "RS256", "RSA proof requires RS256");
+        ensure!(
+            header.get("crit").is_none() && header.get("b64").is_none(),
+            "unsupported JWS extension"
+        );
+        let certificate = openssl::x509::X509::from_der(&unb64(certificate)?)?;
+        ensure!(
+            certificate.public_key()?.public_eq(key),
+            "certificate does not match the registered key"
+        );
+        let (input, signature) = compact
+            .rsplit_once('.')
+            .ok_or_else(|| anyhow::anyhow!("invalid JWT"))?;
+        let mut verifier =
+            openssl::sign::Verifier::new(openssl::hash::MessageDigest::sha256(), key)?;
+        verifier.set_rsa_padding(openssl::rsa::Padding::PKCS1)?;
+        ensure!(
+            verifier.verify_oneshot(&unurl64(signature)?, input.as_bytes())?,
+            "invalid RSA signature"
+        );
+        return Ok(payload);
+    }
     let verifier = JwsRs256Verifier::from_rs256_der(&key.public_key_to_der()?)?;
     Ok(verifier
         .verify(&JwsCompact::from_str(compact)?)?
@@ -128,6 +155,41 @@ pub fn verify_session(compact: &str, secret: &[u8], context: &[u8]) -> Result<Va
     Ok(verifier
         .verify(&JwsCompact::from_str(compact)?)?
         .from_json()?)
+}
+
+/// MS-OAPXBC KDF v2 binds the raw decoded JWT payload bytes, including its
+/// original whitespace/key order, into SHA256(ctx || payload). Never reserialize
+/// the JSON before deriving the verifier. Unknown KDF versions fail closed.
+pub fn verify_session_proof(compact: &str, secret: &[u8]) -> Result<Value> {
+    let (header, _) = inspect_jwt(compact)?;
+    ensure!(header["alg"] == "HS256", "session proof requires HS256");
+    let context = unb64(
+        header
+            .get("ctx")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("missing context"))?,
+    )?;
+    ensure!(
+        matches!(context.len(), 24 | 32),
+        "unsupported session context length"
+    );
+    match header.get("kdf_ver") {
+        None | Some(Value::Number(_))
+            if header.get("kdf_ver").is_none_or(|v| v.as_u64() == Some(1)) =>
+        {
+            verify_session(compact, secret, &context)
+        }
+        Some(value) if value.as_u64() == Some(2) => {
+            let encoded = compact
+                .split('.')
+                .nth(1)
+                .ok_or_else(|| anyhow::anyhow!("missing JWT payload"))?;
+            let mut bound = context;
+            bound.extend(unurl64(encoded)?);
+            verify_session(compact, secret, &openssl::sha::sha256(&bound))
+        }
+        _ => anyhow::bail!("unsupported KDF version"),
+    }
 }
 
 struct Direct<'a> {
@@ -156,6 +218,26 @@ pub fn jwe(payload: &[u8], secret: &[u8], context: &[u8]) -> Result<String> {
         .to_string())
 }
 
+/// Legacy MS-OAPXBC v2 response framing. Microsoft-labelled A256GCM legacy
+/// responses use CBC/PKCS#7 with an empty authentication-tag segment; consumers
+/// including libhimmelblau and ROADtools select this framing for v2 renewal.
+/// Only use over authenticated TLS after verifying the session proof/nonce.
+/// PRT v3 responses must continue using authenticated `jwe` above.
+pub fn legacy_prt_response(payload: &[u8], secret: &[u8], context: &[u8]) -> Result<String> {
+    let key = derive(secret, context)?;
+    let iv = random::<16>()?;
+    let encrypted = openssl::symm::encrypt(
+        openssl::symm::Cipher::aes_256_cbc(),
+        &key,
+        Some(&iv),
+        payload,
+    )?;
+    let header = url64(&serde_json::to_vec(
+        &serde_json::json!({"alg":"dir","enc":"A256GCM","ctx":b64(context)}),
+    )?);
+    Ok(format!("{header}..{}.{}.", url64(&iv), url64(&encrypted)))
+}
+
 pub fn session_jwe(secret: &[u8], transport: &PKey<Public>) -> Result<String> {
     let public = RS256PublicKey::from_public_key_der(&transport.public_key_to_der()?)?;
     let key =
@@ -169,74 +251,13 @@ pub fn session_jwe(secret: &[u8], transport: &PKey<Public>) -> Result<String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use openssl::{
-        encrypt::Decrypter,
-        hash::MessageDigest,
-        rsa::Padding,
-        symm::{Cipher, decrypt_aead},
-    };
+#[path = "../tests/unit/crypto_tests.rs"]
+mod tests;
 
-    #[test]
-    fn kdf_matches_independent_sp800_108_vector() -> Result<()> {
-        let key: Vec<u8> = (0..32).collect();
-        let context: Vec<u8> = (0..24).collect();
-        assert_eq!(
-            derive(&key, &context)?
-                .iter()
-                .map(|v| format!("{v:02x}"))
-                .collect::<String>(),
-            "70296b4334bf08f7bc6953575e6b6c18959dbcad6adb263fb625939d099456b3"
-        );
-        Ok(())
-    }
+#[cfg(test)]
+#[path = "../tests/unit/crypto_kdf_v2_tests.rs"]
+mod kdf_v2_tests;
 
-    fn decrypt(compact: &str, secret: &[u8]) -> Result<Vec<u8>> {
-        let parts: Vec<_> = compact.split('.').collect();
-        let result = decrypt_aead(
-            Cipher::aes_256_gcm(),
-            secret,
-            Some(&unurl64(parts[2])?),
-            parts[0].as_bytes(),
-            &unurl64(parts[3])?,
-            &unurl64(parts[4])?,
-        )?;
-        Ok(result)
-    }
-
-    #[test]
-    fn compact_jwt_session_key_is_usable_by_an_independent_implementation() -> Result<()> {
-        let private = certificate_key()?;
-        let public = PKey::public_key_from_der(&private.public_key_to_der()?)?;
-        let secret = random::<32>()?;
-        let compact = session_jwe(&secret, &public)?;
-        let parts: Vec<_> = compact.split('.').collect();
-        let mut decrypter = Decrypter::new(&private)?;
-        decrypter.set_rsa_padding(Padding::PKCS1_OAEP)?;
-        decrypter.set_rsa_oaep_md(MessageDigest::sha1())?;
-        let wrapped = unurl64(parts[1])?;
-        let mut plaintext = vec![0; decrypter.decrypt_len(&wrapped)?];
-        let n = decrypter.decrypt(&wrapped, &mut plaintext)?;
-        plaintext.truncate(n);
-        assert_eq!(plaintext, secret);
-        assert_eq!(decrypt(&compact, &plaintext)?, b"");
-        Ok(())
-    }
-
-    #[test]
-    fn v3_response_authenticates_both_ciphertext_and_protected_header() -> Result<()> {
-        let secret = random::<32>()?;
-        let context = random::<24>()?;
-        let compact = jwe(b"payload", &secret, &context)?;
-        let key = derive(&secret, &context)?;
-        assert_eq!(decrypt(&compact, &key)?, b"payload");
-        let mut parts: Vec<String> = compact.split('.').map(str::to_string).collect();
-        parts[4] = url64(&[0; 16]);
-        assert!(decrypt(&parts.join("."), &key).is_err());
-        let mut parts: Vec<String> = compact.split('.').map(str::to_string).collect();
-        parts[0] = url64(br#"{"alg":"dir","enc":"A256GCM","ctx":"changed"}"#);
-        assert!(decrypt(&parts.join("."), &key).is_err());
-        Ok(())
-    }
-}
+#[cfg(test)]
+#[path = "../tests/unit/crypto_legacy_certificate_proof_tests.rs"]
+mod legacy_certificate_proof_tests;

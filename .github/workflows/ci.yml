@@ -22,5 +22,103 @@ jobs:
       - run: cargo test --locked --no-default-features
       - run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
 
+      - run: cargo test --locked --manifest-path tests/test-server/Cargo.toml
+      - run: cargo clippy --locked --manifest-path tests/test-server/Cargo.toml --all-targets -- -D warnings
+      - run: cargo fmt --manifest-path tests/test-server/Cargo.toml -- --check
       - run: cargo fmt --all -- --check
         if: always()
+
+
+  libhimmelblau-interop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@5d458579430fc14a04a08a1e7d3694f545e91ce6
+        with:
+          toolchain: 1.96.0
+          components: rustfmt, clippy
+      - run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev ca-certificates curl iproute2 util-linux python3
+      - run: cargo fmt --manifest-path tests/interop/Cargo.toml -- --check
+      - run: cargo build --locked --manifest-path tests/interop/Cargo.toml
+      - run: cargo clippy --locked --manifest-path tests/interop/Cargo.toml -- -D warnings
+      - name: Check the pinned published client's request inventory
+        run: |
+          python3 -m unittest discover -s tests/interop -p 'test_inventory.py'
+          client_source=$(find "${CARGO_HOME:-$HOME/.cargo}/registry/src" -maxdepth 2 -type d -name libhimmelblau-0.8.47 -print -quit)
+          test -n "$client_source"
+          python3 tests/interop/inventory.py --source "$client_source/src"
+      - name: Run all client scenarios with loopback-only networking
+        id: lib_scenarios
+        run: |
+          mkdir -p interop-reports
+          sudo env CI=true INTEROP_REPORT_DIR="$PWD/interop-reports" unshare --net -- bash -euc '
+            ip link set lo up
+            tests/interop/run_all.sh tests/interop/target/debug/mittelblau-client-interop
+          '
+      - name: Require runtime evidence for every inventoried request shape
+        if: always() && steps.lib_scenarios.outcome != 'skipped'
+        run: |
+          client_source=$(find "${CARGO_HOME:-$HOME/.cargo}/registry/src" -maxdepth 2 -type d -name libhimmelblau-0.8.47 -print -quit)
+          test -n "$client_source"
+          python3 tests/interop/inventory.py --source "$client_source/src" --reports interop-reports
+      - name: Publish sanitized request and coverage reports
+        if: always() && steps.lib_scenarios.outcome != 'skipped'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: libhimmelblau-request-coverage
+          path: interop-reports/
+          if-no-files-found: error
+
+  research-clients:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: dirkjanm/ROADtools
+          ref: 792708365789be4e6f58db65c3f90701159fd0ea
+          path: .clients/roadtools
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: Gerenios/AADInternals
+          ref: 13f207d9ec08761ac85d9fb1311ecb719e25add4
+          path: .clients/aadinternals
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@5d458579430fc14a04a08a1e7d3694f545e91ce6
+        with:
+          toolchain: 1.96.0
+      - name: Prepare pinned clients and native PowerShell
+        run: |
+          sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev ca-certificates curl iproute2 util-linux python3-venv
+          pwsh -NoLogo -NoProfile -Command '$ErrorActionPreference="Stop"; if ($PSVersionTable.PSEdition -ne "Core" -or !$IsLinux) { throw "Native Linux PowerShell required" }; $PSVersionTable.PSVersion.ToString()'
+          python3 -m venv .research-venv
+          .research-venv/bin/pip install --require-hashes -r tests/research-clients/requirements.txt
+          .research-venv/bin/pip install --no-build-isolation --no-deps .clients/roadtools/roadlib
+          python3 tests/research-clients/prepare_aadinternals.py .clients/aadinternals
+      - run: cargo build --locked --manifest-path tests/interop/Cargo.toml
+      - name: ROADtools and AADInternals against Mittelblau with loopback-only networking
+        id: research_scenarios
+        run: |
+          mkdir -p research-client-reports
+          powershell=$(command -v pwsh)
+          sudo env POWERSHELL_EXECUTABLE="$powershell" CI=true TZ=UTC INTEROP_REPORT_DIR="$PWD/research-client-reports" REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt unshare --net -- bash -euc '
+            ip link set lo up
+            tests/research-clients/run_suite.sh tests/interop/target/debug/mittelblau-client-interop               .research-venv/bin/python "$POWERSHELL_EXECUTABLE" .clients/roadtools .clients/aadinternals
+          '
+      - name: Require complete external-client outcomes and request witnesses
+        if: always() && steps.research_scenarios.outcome != 'skipped'
+        run: python3 tests/research-clients/check_reports.py research-client-reports
+      - name: Publish sanitized research-client results
+        if: always() && steps.research_scenarios.outcome != 'skipped'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: research-client-interoperability
+          path: research-client-reports/
+          if-no-files-found: error

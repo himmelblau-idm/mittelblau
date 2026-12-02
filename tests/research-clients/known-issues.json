@@ -1,0 +1,40 @@
+[
+  {
+    "id": "ROAD-OPAQUE-PRT-INPUT",
+    "component": "ROADtools",
+    "revision": "792708365789be4e6f58db65c3f90701159fd0ea",
+    "classification": "input-format assumption",
+    "observation": "ensure_plain_prt treats a dotless PRT as base64 text. Mittelblau's opaque PRT handles therefore cannot be supplied directly to setprt.",
+    "handling": "Use setprt's supported base64 input representation. The method decodes the original opaque token before issuing real requests. ROADtools source is unmodified.",
+    "upstream_filed": false
+  },
+  {
+    "id": "AADI-TOTP-COUNTER",
+    "component": "AADInternals",
+    "revision": "13f207d9ec08761ac85d9fb1311ecb719e25add4",
+    "classification": "algorithm discrepancy with RFC 6238",
+    "observation": "Generate-tOTP rounds an integer time-step counter; the RFC vector at 59 seconds yields 37359152 instead of 94287082. New-OTP includes a 15-second compensation for this rounding behavior.",
+    "handling": "Patch Generate-tOTP to floor the counter and remove New-OTP's compensating time shift; verify the RFC vector and a real server MFA exchange.",
+    "patch": "patches/aadinternals-portable.patch",
+    "upstream_filed": false
+  },
+  {
+    "id": "AADI-PSCORE-REDIRECT",
+    "component": "AADInternals",
+    "revision": "13f207d9ec08761ac85d9fb1311ecb719e25add4",
+    "classification": "PowerShell Core compatibility",
+    "observation": "Get-AccessTokenWithPRTToken calls Invoke-WebRequest directly with MaximumRedirection 0; on PowerShell Core it throws on a successful 302 despite SilentlyContinue.",
+    "handling": "Use AADInternals' existing Invoke-WebRequest2 wrapper for this call. It already implements the PowerShell Core SkipHttpErrorCheck behavior.",
+    "patch": "patches/aadinternals-portable.patch",
+    "upstream_filed": false
+  },
+  {
+    "id": "AADI-MODULE-PLATFORM",
+    "component": "AADInternals",
+    "revision": "13f207d9ec08761ac85d9fb1311ecb719e25add4",
+    "classification": "platform limitation",
+    "observation": "Importing the complete module fails on Linux PowerShell with an invalid assembly name. The module includes Windows-only assemblies and features.",
+    "handling": "Dot-source the actual portable OAuth, PRT and MFA scripts and reproduce the manifest's New-AADIntOTP command prefix with an alias. No Windows device-enrollment, CNG, COM, WAM or full-module compatibility is claimed.",
+    "upstream_filed": false
+  }
+]
