@@ -14,6 +14,12 @@ Transactions expire with their browser login and are consumed on completion.
 
 Password + entropy uses SAS BeginAuth/EndAuth/ProcessAuth. Passwordless uses
 GetCredentialType/GetOneTimeCode/GetSessionState and the Remote NGC login form.
+Passwordless NGC still passes through the configured password-change policy:
+`password_change_required` presents the password-change flow after approval,
+even though the user has not supplied a password during this sign-in.
+The login config may include the NGC endpoint URLs when the feature is disabled;
+`HasRemoteNGC` remains false and no Remote NGC challenge can be started.
+
 Tokens record `ngcmfa` and `mfa`; password authentication additionally records `pwd`.
 
 ## Disposable test service

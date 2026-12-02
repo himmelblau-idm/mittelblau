@@ -586,26 +586,37 @@ impl EntraServer {
             Failure::InvalidGrant,
             "NGC state mismatch",
         )?;
-        let login = self
-            .sessions
-            .remove(&id)
-            .ok_or_else(|| reject(Failure::InvalidGrant, "unknown NGC session"))?;
-        let flow = login.flow.clone();
-        let context = login.context.clone();
-        self.start_mfa(id.clone(), login)?;
-        // Remote NGC retains the browser's original flow/context throughout polling.
-        let session = self.authentication.pending.get_mut(&id).unwrap();
-        session.login.flow = flow.clone();
-        session.login.context = context.clone();
-        session.login.canary = parameter(&request.headers, "canary")?.into();
-        let begin = json!({"Method":"BeginAuth","AuthMethodId":"PhoneAppNotification","flowToken":flow,"ctx":context});
-        self.begin_auth(request, &begin)?;
-        let session = self.authentication.pending.get_mut(&id).unwrap();
-        session.login.flow = flow;
-        session.login.context = context;
-        session.remote_ngc = true;
-        Reply::json(json!({"RemoteNgcParams":{"SessionIdentifier":id,"Entropy":session.entropy}}))
+        // Keep the original browser state available for SDK fallback and retries.
+        // Delivery attempts remain counted even if the provider reports an error.
+        let login = login.clone();
+        let result = (|| {
+            let flow = login.flow.clone();
+            let context = login.context.clone();
+            let canary = login.canary.clone();
+            self.start_mfa(id.clone(), login)?;
+            // Remote NGC retains the browser's original state throughout polling.
+            let session = self.authentication.pending.get_mut(&id).unwrap();
+            session.login.flow = flow.clone();
+            session.login.context = context.clone();
+            session.login.canary = canary;
+            let begin = json!({"Method":"BeginAuth","AuthMethodId":"PhoneAppNotification","flowToken":flow,"ctx":context});
+            self.begin_auth(request, &begin)?;
+            let session = self.authentication.pending.get_mut(&id).unwrap();
+            session.login.flow = flow;
+            session.login.context = context;
+            session.remote_ngc = true;
+            Reply::json(
+                json!({"RemoteNgcParams":{"SessionIdentifier":id,"Entropy":session.entropy}}),
+            )
+        })();
+        if result.is_ok() {
+            self.sessions.remove(&id);
+        } else {
+            self.authentication.pending.remove(&id);
+        }
+        result
     }
+
     pub(super) fn remote_ngc_poll(
         &mut self,
         request: &Request,
@@ -871,11 +882,15 @@ impl EntraServer {
             Failure::InvalidGrant,
             "MFA already begun",
         )?;
-        let entropy = loop {
-            let byte = random::<1>()?[0];
-            if byte < 180 {
-                break 10 + byte % 90;
+        let entropy = if method == "PhoneAppNotification" {
+            loop {
+                let byte = random::<1>()?[0];
+                if byte < 180 {
+                    break 10 + byte % 90;
+                }
             }
+        } else {
+            0
         };
         let next_flow = handle()?;
         let next_context = handle()?;

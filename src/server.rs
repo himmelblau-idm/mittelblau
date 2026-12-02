@@ -307,7 +307,7 @@ impl ServerConfig {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct LoginSession {
     flow: String,
     context: String,
