@@ -1906,3 +1906,51 @@ fn legacy_tap_rejects_invalid_lengths_without_panicking_or_poisoning_logins() ->
     }
     Ok(())
 }
+
+#[test]
+fn malformed_restored_credential_digests_are_rejected() -> Result<()> {
+    let password = Password::new("correct-password")?;
+    let tap = TemporaryAccessPass::new("correct-tap", 1, u64::MAX, true)?;
+    for length in [0, 1, 31, 33] {
+        let mut stored = serde_json::to_value(&password)?;
+        stored["digest"] = json!(vec![0u8; length]);
+        let restored: Password = serde_json::from_value(stored)?;
+        assert!(!restored.verify("correct-password")?);
+
+        let mut stored = serde_json::to_value(&tap)?;
+        stored["digest"] = json!(vec![0u8; length]);
+        let restored: TemporaryAccessPass = serde_json::from_value(stored)?;
+        let (_dir, mut server, _) = backend()?;
+        server.replace_tap(Some(restored));
+        assert!(!server.verify_tap("correct-tap")?);
+    }
+    assert!(password.verify("correct-password")?);
+    Ok(())
+}
+
+#[test]
+fn malformed_restored_mfa_code_hash_is_rejected() -> Result<()> {
+    for length in [0, 1, 31, 33] {
+        let (_dir, mut server, _) = backend()?;
+        let mut settings = policy()?;
+        settings.delivery_methods = vec![DeliveryMethod {
+            id: "OneWaySMS".into(),
+            display: "***1234".into(),
+        }];
+        server.set_authentication(settings)?;
+        server.set_delivery_provider(Arc::new(Delivery::default()));
+        let page = password_login(&mut server)?;
+        let begun = begin(&mut server, &page, "OneWaySMS")?;
+        let mut stored = serde_json::to_value(&server.authentication)?;
+        for session in stored["pending"].as_object_mut().unwrap().values_mut() {
+            session["code_hash"] = json!(vec![0u8; length]);
+        }
+        server.authentication = serde_json::from_value(stored)?;
+        assert_eq!(
+            end(&mut server, &page, &begun, "OneWaySMS", "123456")?["Success"],
+            false
+        );
+        assert!(server.codes.is_empty());
+    }
+    Ok(())
+}

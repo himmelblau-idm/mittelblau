@@ -39,7 +39,7 @@ impl Password {
             MessageDigest::sha256(),
             &mut digest,
         )?;
-        Ok(memcmp::eq(&digest, &self.digest))
+        Ok(self.digest.len() == digest.len() && memcmp::eq(&digest, &self.digest))
     }
 }
 
@@ -133,6 +133,7 @@ impl TemporaryAccessPass {
     }
     fn verify(&mut self, value: &str, time: u64) -> bool {
         if !self.available(time)
+            || self.digest.len() != 32
             || !memcmp::eq(&self.digest, &openssl::sha::sha256(value.as_bytes()))
         {
             return false;
@@ -994,10 +995,9 @@ impl EntraServer {
                 .ok_or_else(|| reject(Failure::InvalidGrant, "TOTP unavailable"))?
                 .verify(code, time)?
         } else {
-            session
-                .code_hash
-                .as_ref()
-                .is_some_and(|hash| memcmp::eq(hash, &openssl::sha::sha256(code.as_bytes())))
+            session.code_hash.as_ref().is_some_and(|hash| {
+                hash.len() == 32 && memcmp::eq(hash, &openssl::sha::sha256(code.as_bytes()))
+            })
         };
         session.complete = valid;
         if valid {
