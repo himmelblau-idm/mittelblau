@@ -75,6 +75,7 @@ pub fn backend(directory: &Path, scenario: &str) -> Result<EntraServer> {
                 policy.require_mfa = false;
             }
         }
+        "authenticator" | "ngc" => {}
         "password" | "device" | "rejections" => policy.require_mfa = false,
         "tap" | "tap-stepup" | "broker" => {
             let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();

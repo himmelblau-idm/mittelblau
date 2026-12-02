@@ -307,7 +307,7 @@ impl ServerConfig {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct LoginSession {
     flow: String,
     context: String,
@@ -1113,6 +1113,7 @@ impl EntraServer {
                 let canary = handle()?;
                 let config = json!({"pgid":"ConvergedSignIn","sessionId":session,"sFT":flow,"sCtx":context,"canary":canary,
                     "urlFidoLogin":format!("{login}/common/fido"),"urlResume":format!("{login}/common/login"),"iAllowedIdentities":2,
+                    "urlGetOneTimeCode":format!("{login}/common/GetOneTimeCode"),"urlSessionState":format!("{login}/common/GetSessionState"),"iMaxPollAttempts":60,
                     "urlPost":format!("{login}/common/login"),"urlGetCredentialType":format!("{login}/common/GetCredentialType")});
                 self.sessions.insert(
                     session,
@@ -1143,6 +1144,11 @@ impl EntraServer {
                     data
                 };
                 self.password_change(p, &payload)
+            }
+            ("POST", "/common/GetOneTimeCode") => self.remote_ngc_begin(request, &data),
+            ("POST", "/common/GetSessionState") => self.remote_ngc_poll(request, &data, &query),
+            ("POST", "/common/login") if form.contains_key("psRNGCSLK") => {
+                self.remote_ngc_login(&form)
             }
             ("POST", "/common/fido") => self.fido_challenge(&form),
             ("POST", "/common/SAS/BeginAuth") => self.begin_auth(request, &data),

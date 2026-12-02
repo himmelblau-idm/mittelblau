@@ -21,7 +21,8 @@ out-of-band SMS/email codes have bounded attempts; voice approvals use polling.
 `ConsolidatedTelephony` completes as `OneWaySMS`. Challenge state expires and is
 bound to context, canary, session and method. TOTP replay counters, account
 cooldowns, delivery limits and challenge state survive snapshots. Microsoft
-Authenticator push and Remote NGC are not advertised or implemented.
+Authenticator number matching supports password + notification and passwordless Remote NGC.
+The embedder supplies an authenticated DeliveryProvider callback; no mobile app or Microsoft push gateway is implemented.
 
 FIDO bootstrap preserves the initiating page state. Assertion verification checks
 P-256/RSA signatures, origin/RP, challenge, presence/verification, optional user

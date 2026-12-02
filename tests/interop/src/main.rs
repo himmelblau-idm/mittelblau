@@ -26,6 +26,26 @@ async fn main() -> Result<()> {
         "server" => {
             let mut server =
                 mittelblau_test_server::TestServer::new(profiles::backend(directory, scenario)?);
+            if matches!(scenario, "authenticator" | "ngc") {
+                use mittelblau::server::authentication::{
+                    AuthenticationPolicy, DeliveryMethod, Password,
+                };
+                server = server.with_authenticator(AuthenticationPolicy {
+                    password: if scenario == "ngc" {
+                        None
+                    } else {
+                        Some(Password::new(profiles::PASSWORD)?)
+                    },
+                    legacy_tap: false,
+                    require_mfa: true,
+                    remote_ngc: scenario == "ngc",
+                    delivery_methods: vec![DeliveryMethod {
+                        id: "PhoneAppNotification".into(),
+                        display: "Authenticator".into(),
+                    }],
+                    ..Default::default()
+                })?;
+            }
             let http = tiny_http::Server::https(
                 ("0.0.0.0", 443),
                 tiny_http::SslConfig {

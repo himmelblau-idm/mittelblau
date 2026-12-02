@@ -1503,3 +1503,385 @@ fn uncertain_delivery_failures_are_bounded_without_bricking_totp_retry() -> Resu
     );
     Ok(())
 }
+
+#[test]
+fn authenticator_password_and_remote_ngc_require_callback_approval() -> Result<()> {
+    for remote in [false, true] {
+        let (_dir, mut server, clock) = backend()?;
+        let delivery = Arc::new(Delivery::default());
+        let mut configured = policy()?;
+        configured.totp = None;
+        configured.remote_ngc = remote;
+        configured.delivery_methods = vec![DeliveryMethod {
+            id: "PhoneAppNotification".into(),
+            display: "Authenticator".into(),
+        }];
+        server.set_authentication(configured)?;
+        server.set_delivery_provider(delivery.clone());
+        let page = if remote {
+            authorize(&mut server)?
+        } else {
+            password_login(&mut server)?
+        };
+        let challenge = if remote {
+            let credentials = json_reply(server.dispatch(&request("POST", "/common/GetCredentialType", json!({"username":USER,"flowToken":page["sFT"],"originalRequest":page["sCtx"],"isRemoteNGCSupported":true})))?)?;
+            assert_eq!(credentials["Credentials"]["HasRemoteNGC"], true);
+            let mut req = request(
+                "POST",
+                "/common/GetOneTimeCode",
+                json!({"Channel":"Authenticator","OldDeviceCode":credentials["Credentials"]["RemoteNgcParams"]["SessionIdentifier"],"FlowToken":page["sFT"],"OriginalRequest":page["sCtx"]}),
+            );
+            req.headers
+                .insert("canary".into(), field(&page, "canary")?.into());
+            let result = json_reply(server.dispatch(&req)?)?;
+            json!({"SessionId":result["RemoteNgcParams"]["SessionIdentifier"],"Entropy":result["RemoteNgcParams"]["Entropy"],"FlowToken":page["sFT"],"Ctx":page["sCtx"]})
+        } else {
+            begin(&mut server, &page, "PhoneAppNotification")?
+        };
+        assert_eq!(
+            delivery.code.lock().unwrap().as_str(),
+            challenge["Entropy"].to_string()
+        );
+        if !remote {
+            // The displayed number is not accepted as an OTP on the browser channel.
+            let mut req = request(
+                "POST",
+                "/common/SAS/EndAuth",
+                json!({"Method":"EndAuth","SessionId":challenge["SessionId"],"AuthMethodId":"PhoneAppNotification","FlowToken":challenge["FlowToken"],"Ctx":challenge["Ctx"],"AdditionalAuthData":challenge["Entropy"].to_string()}),
+            );
+            req.headers
+                .insert("canary".into(), field(&page, "canary")?.into());
+            assert_eq!(server.dispatch(&req)?.status, 400);
+        }
+        let poll = |server: &mut EntraServer| -> Result<Value> {
+            if remote {
+                let mut req = request(
+                    "POST",
+                    &format!(
+                        "/common/GetSessionState?code={}",
+                        field(&challenge, "SessionId")?
+                    ),
+                    json!({"DeviceCode":challenge["SessionId"]}),
+                );
+                req.headers
+                    .insert("canary".into(), field(&page, "canary")?.into());
+                json_reply(server.dispatch(&req)?)
+            } else {
+                let mut req = request(
+                    "GET",
+                    "/common/SAS/EndAuth?authMethodId=PhoneAppNotification&pollCount=1",
+                    Value::Null,
+                );
+                for (header, key) in [
+                    ("x-ms-sessionid", "SessionId"),
+                    ("x-ms-flowtoken", "FlowToken"),
+                    ("x-ms-ctx", "Ctx"),
+                ] {
+                    req.headers
+                        .insert(header.into(), field(&challenge, key)?.into());
+                }
+                json_reply(server.dispatch(&req)?)
+            }
+        };
+        let pending = poll(&mut server)?;
+        assert_eq!(
+            if remote {
+                pending["AuthorizationState"].clone()
+            } else {
+                pending["Success"].clone()
+            },
+            if remote { json!(0) } else { json!(false) }
+        );
+        delivery.status.store(1, Ordering::SeqCst);
+        clock.fetch_add(5, Ordering::SeqCst);
+        let approved = poll(&mut server)?;
+        let finished = if remote {
+            assert_eq!(approved["AuthorizationState"], 2);
+            let completion = form(
+                "/common/login",
+                &[
+                    ("code", field(&challenge, "SessionId")?),
+                    ("psRNGCSLK", field(&challenge, "SessionId")?),
+                    ("psRNGCEntropy", &challenge["Entropy"].to_string()),
+                    ("login", USER),
+                    ("loginfmt", USER),
+                    ("flowToken", field(&page, "sFT")?),
+                    ("ctx", field(&page, "sCtx")?),
+                    ("canary", field(&page, "canary")?),
+                ],
+            );
+            let reply = server.dispatch(&completion)?;
+            assert_eq!(server.dispatch(&completion)?.status, 400);
+            reply
+        } else {
+            process(&mut server, &page, &approved, "PhoneAppNotification")?
+        };
+        let token = redeem(&mut server, finished)?;
+        let claims = inspect_jwt(field(&token, "access_token")?)?.1;
+        assert!(claims["amr"].as_array().unwrap().contains(&json!("ngcmfa")));
+        assert_eq!(
+            claims["amr"].as_array().unwrap().contains(&json!("pwd")),
+            !remote
+        );
+    }
+    Ok(())
+}
+
+fn ngc_start_request(page: &Value) -> Result<Request> {
+    let mut req = request(
+        "POST",
+        "/common/GetOneTimeCode",
+        json!({
+            "Channel":"Authenticator", "OldDeviceCode":page["sessionId"],
+            "FlowToken":page["sFT"], "OriginalRequest":page["sCtx"]
+        }),
+    );
+    req.headers
+        .insert("canary".into(), field(page, "canary")?.into());
+    Ok(req)
+}
+fn ngc_poll_request(page: &Value, challenge: &Value) -> Result<Request> {
+    let id = field(&challenge["RemoteNgcParams"], "SessionIdentifier")?;
+    let mut req = request(
+        "POST",
+        &format!("/common/GetSessionState?code={id}"),
+        json!({"DeviceCode":id}),
+    );
+    req.headers
+        .insert("canary".into(), field(page, "canary")?.into());
+    Ok(req)
+}
+fn ngc_completion(page: &Value, challenge: &Value) -> Result<Request> {
+    let id = field(&challenge["RemoteNgcParams"], "SessionIdentifier")?;
+    Ok(form(
+        "/common/login",
+        &[
+            ("code", id),
+            ("psRNGCSLK", id),
+            (
+                "psRNGCEntropy",
+                &challenge["RemoteNgcParams"]["Entropy"].to_string(),
+            ),
+            ("login", USER),
+            ("loginfmt", USER),
+            ("flowToken", field(page, "sFT")?),
+            ("ctx", field(page, "sCtx")?),
+            ("canary", field(page, "canary")?),
+        ],
+    ))
+}
+fn ngc_policy() -> Result<AuthenticationPolicy> {
+    let mut settings = policy()?;
+    settings.remote_ngc = true;
+    settings.delivery_methods = vec![DeliveryMethod {
+        id: "PhoneAppNotification".into(),
+        display: "Authenticator".into(),
+    }];
+    Ok(settings)
+}
+#[test]
+fn ngc_review_failed_start_preserves_retry_fallback_and_delivery_limits() -> Result<()> {
+    let (_directory, mut server, clock) = backend()?;
+    server.set_authentication(ngc_policy()?)?;
+    let failing = Arc::new(FailingDelivery {
+        attempts: AtomicU64::new(0),
+    });
+    server.set_delivery_provider(failing.clone());
+    let page = authorize(&mut server)?;
+    let start = ngc_start_request(&page)?;
+    for _ in 0..10 {
+        assert_eq!(server.dispatch(&start)?.status, 400);
+        assert!(
+            serde_json::to_value(&server.authentication)?["pending"]
+                .as_object()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(server.sessions.contains_key(field(&page, "sessionId")?));
+    }
+    // Rolling back the provisional challenge must not roll back send limits.
+    assert_eq!(server.dispatch(&start)?.status, 400);
+    assert_eq!(failing.attempts.load(Ordering::SeqCst), 10);
+    let fallback = server.dispatch(&form(
+        "/common/login",
+        &[
+            ("login", USER),
+            ("passwd", "correct horse battery staple"),
+            ("ctx", field(&page, "sCtx")?),
+            ("flowToken", field(&page, "sFT")?),
+            ("canary", field(&page, "canary")?),
+            ("client_id", "ci"),
+        ],
+    ))?;
+    assert_eq!(config(fallback)?["pgid"], "ConvergedTFA");
+
+    // Failure before BeginAuth (capacity exhaustion) also preserves browser state.
+    server.set_authentication(ngc_policy()?)?;
+    let page = authorize(&mut server)?;
+    let login = server.sessions[field(&page, "sessionId")?].clone();
+    for index in 0..MAX_PENDING_ANONYMOUS {
+        server.start_mfa(format!("occupied-{index}"), login.clone())?;
+    }
+    assert_eq!(server.dispatch(&ngc_start_request(&page)?)?.status, 400);
+    assert!(server.sessions.contains_key(field(&page, "sessionId")?));
+    assert_eq!(
+        serde_json::to_value(&server.authentication)?["pending"]
+            .as_object()
+            .unwrap()
+            .len(),
+        MAX_PENDING_ANONYMOUS
+    );
+
+    // A transient provider error followed by a successful retry on the same page.
+    clock.fetch_add(301, Ordering::SeqCst);
+    server.set_authentication(ngc_policy()?)?;
+    let page = authorize(&mut server)?;
+    let start = ngc_start_request(&page)?;
+    assert_eq!(server.dispatch(&start)?.status, 400);
+    assert!(
+        serde_json::to_value(&server.authentication)?["pending"]
+            .as_object()
+            .unwrap()
+            .is_empty()
+    );
+    server.set_delivery_provider(Arc::new(Delivery::default()));
+    assert!(
+        json_reply(server.dispatch(&start)?)?["RemoteNgcParams"]["Entropy"]
+            .as_u64()
+            .unwrap()
+            >= 10
+    );
+    assert!(!server.sessions.contains_key(field(&page, "sessionId")?));
+    Ok(())
+}
+#[test]
+fn ngc_review_rejects_disabled_state_mismatches_fast_polls_denial_and_expiry() -> Result<()> {
+    let (_directory, mut server, clock) = backend()?;
+    let mut settings = ngc_policy()?;
+    settings.remote_ngc = false;
+    server.set_authentication(settings)?;
+    let delivery = Arc::new(Delivery::default());
+    server.set_delivery_provider(delivery.clone());
+    let page = authorize(&mut server)?;
+    let fake = json!({"RemoteNgcParams":{"SessionIdentifier":page["sessionId"],"Entropy":42}});
+    let credentials = json_reply(server.dispatch(&request("POST","/common/GetCredentialType",json!({"username":USER,"flowToken":page["sFT"],"originalRequest":page["sCtx"],"isRemoteNGCSupported":true})))?)?;
+    assert_eq!(credentials["Credentials"]["HasRemoteNGC"], false);
+    assert_eq!(server.dispatch(&ngc_start_request(&page)?)?.status, 400);
+    assert_eq!(
+        server.dispatch(&ngc_poll_request(&page, &fake)?)?.status,
+        400
+    );
+    assert_eq!(server.dispatch(&ngc_completion(&page, &fake)?)?.status, 400);
+    assert_eq!(delivery.sends.load(Ordering::SeqCst), 0);
+
+    server.set_authentication(ngc_policy()?)?;
+    let page = authorize(&mut server)?;
+    for key in ["FlowToken", "OriginalRequest"] {
+        let mut req = ngc_start_request(&page)?;
+        let mut body: Value = serde_json::from_slice(&req.body)?;
+        body[key] = json!("wrong");
+        req.body = serde_json::to_vec(&body)?;
+        assert_eq!(server.dispatch(&req)?.status, 400);
+    }
+    let mut req = ngc_start_request(&page)?;
+    req.headers.insert("canary".into(), "wrong".into());
+    assert_eq!(server.dispatch(&req)?.status, 400);
+    assert_eq!(delivery.sends.load(Ordering::SeqCst), 0);
+    let challenge = json_reply(server.dispatch(&ngc_start_request(&page)?)?)?;
+    let completion = ngc_completion(&page, &challenge)?;
+    assert_eq!(server.dispatch(&completion)?.status, 400);
+    let mut wrong = ngc_poll_request(&page, &challenge)?;
+    wrong.headers.insert("canary".into(), "wrong".into());
+    assert_eq!(server.dispatch(&wrong)?.status, 400);
+    wrong = ngc_poll_request(&page, &challenge)?;
+    wrong.target = "/common/GetSessionState?code=wrong".into();
+    assert_eq!(server.dispatch(&wrong)?.status, 400);
+    wrong = ngc_poll_request(&page, &challenge)?;
+    wrong.body = serde_json::to_vec(&json!({"DeviceCode":"wrong"}))?;
+    assert_eq!(server.dispatch(&wrong)?.status, 400);
+    let poll = ngc_poll_request(&page, &challenge)?;
+    assert_eq!(
+        json_reply(server.dispatch(&poll)?)?["AuthorizationState"],
+        0
+    );
+    assert_eq!(server.dispatch(&poll)?.status, 400);
+    delivery.status.store(2, Ordering::SeqCst);
+    clock.fetch_add(5, Ordering::SeqCst);
+    assert_eq!(
+        json_reply(server.dispatch(&poll)?)?["AuthorizationState"],
+        1
+    );
+    assert_eq!(server.dispatch(&completion)?.status, 400);
+    delivery.status.store(1, Ordering::SeqCst);
+    clock.fetch_add(5, Ordering::SeqCst);
+    assert_eq!(server.dispatch(&poll)?.status, 400);
+    assert_eq!(server.dispatch(&completion)?.status, 400);
+    // A fresh pending challenge expires even if its provider subsequently approves.
+    let page = authorize(&mut server)?;
+    let challenge = json_reply(server.dispatch(&ngc_start_request(&page)?)?)?;
+    clock.fetch_add(301, Ordering::SeqCst);
+    assert_eq!(
+        server
+            .dispatch(&ngc_poll_request(&page, &challenge)?)?
+            .status,
+        400
+    );
+    assert_eq!(
+        server.dispatch(&ngc_completion(&page, &challenge)?)?.status,
+        400
+    );
+    Ok(())
+}
+#[test]
+fn ngc_review_other_mfa_methods_keep_zero_entropy() -> Result<()> {
+    let (_directory, mut server, _clock) = backend()?;
+    let mut settings = policy()?;
+    let methods = [
+        "OneWaySMS",
+        "ConsolidatedTelephony",
+        "EmailOTP",
+        "TwoWayVoiceOffice",
+    ];
+    settings.delivery_methods = methods
+        .iter()
+        .map(|id| DeliveryMethod {
+            id: (*id).into(),
+            display: "test destination".into(),
+        })
+        .collect();
+    server.set_authentication(settings)?;
+    let delivery = Arc::new(Delivery::default());
+    server.set_delivery_provider(delivery.clone());
+    for method in methods.into_iter().chain(["PhoneAppOTP"]) {
+        let page = password_login(&mut server)?;
+        let challenge = begin(&mut server, &page, method)?;
+        assert_eq!(challenge["Entropy"], 0, "{method}");
+        if method == "TwoWayVoiceOffice" {
+            let mut poll = request(
+                "GET",
+                "/common/SAS/EndAuth?authMethodId=TwoWayVoiceOffice&pollCount=1",
+                Value::Null,
+            );
+            for (header, key) in [
+                ("x-ms-sessionid", "SessionId"),
+                ("x-ms-flowtoken", "FlowToken"),
+                ("x-ms-ctx", "Ctx"),
+            ] {
+                poll.headers
+                    .insert(header.into(), field(&challenge, key)?.into());
+            }
+            assert_eq!(json_reply(server.dispatch(&poll)?)?["Entropy"], 0);
+        } else {
+            let code = if method == "PhoneAppOTP" {
+                independent_totp(1_800_000_000)?
+            } else {
+                delivery.code.lock().unwrap().clone()
+            };
+            assert_eq!(
+                end(&mut server, &page, &challenge, method, &code)?["Entropy"],
+                0
+            );
+        }
+    }
+    Ok(())
+}
