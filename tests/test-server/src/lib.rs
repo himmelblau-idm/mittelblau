@@ -1,8 +1,11 @@
 //! Explicitly test-only consumer of Mittelblau's public protocol API.
 //! Fixture credentials, control routes and failure injection live in this crate.
 use anyhow::{Result, ensure};
+use mittelblau::server::authentication::{AuthenticationPolicy, DeliveryProvider, DeliveryStatus};
 use mittelblau::server::{EntraServer, Reply, Request};
 use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -11,12 +14,50 @@ use std::{
 #[path = "../../support/mod.rs"]
 pub mod fixtures;
 
+// Deliberately test-only: relay the displayed number instead of running a mobile app.
+#[derive(Default)]
+struct FakeAuthenticator {
+    transactions: HashMap<String, (String, bool)>,
+    sessions: HashMap<String, String>,
+    last_transaction: Option<String>,
+}
+struct FakeDelivery(Arc<Mutex<FakeAuthenticator>>);
+impl DeliveryProvider for FakeDelivery {
+    fn send(&self, _: &str, method: &str, transaction: &str, code: &str) -> Result<()> {
+        ensure!(
+            method == "PhoneAppNotification",
+            "fake supports Authenticator only"
+        );
+        let mut state = self.0.lock().unwrap();
+        state
+            .transactions
+            .insert(transaction.into(), (code.into(), false));
+        state.last_transaction = Some(transaction.into());
+        Ok(())
+    }
+    fn poll(&self, transaction: &str) -> Result<DeliveryStatus> {
+        let state = self.0.lock().unwrap();
+        Ok(
+            if state
+                .transactions
+                .get(transaction)
+                .is_some_and(|(_, approved)| *approved)
+            {
+                DeliveryStatus::Approved
+            } else {
+                DeliveryStatus::Pending
+            },
+        )
+    }
+}
+
 pub struct TestServer {
     backend: EntraServer,
     events: Vec<Value>,
     event_log: Option<PathBuf>,
     failure: Option<String>,
     hello_registered: bool,
+    authenticator: Arc<Mutex<FakeAuthenticator>>,
 }
 fn json_reply(status: u16, value: Value) -> Result<Reply> {
     Ok(Reply {
@@ -33,7 +74,15 @@ impl TestServer {
             event_log: None,
             failure: None,
             hello_registered: false,
+            authenticator: Arc::default(),
         }
+    }
+    /// Install the fake callback adapter for a caller-supplied notification policy.
+    pub fn with_authenticator(mut self, policy: AuthenticationPolicy) -> Result<Self> {
+        self.backend.set_authentication(policy)?;
+        self.backend
+            .set_delivery_provider(Arc::new(FakeDelivery(self.authenticator.clone())));
+        Ok(self)
     }
     pub fn with_event_log(mut self, path: &Path) -> Self {
         self.event_log = Some(path.into());
@@ -57,6 +106,22 @@ impl TestServer {
     /// recognizes them, even if its legacy test-support feature is enabled.
     pub fn dispatch(&mut self, request: &Request) -> Result<Reply> {
         let path = request.target.split('?').next().unwrap_or("");
+        if request.method == "POST" && path == "/__authenticator" {
+            let data: Value = serde_json::from_slice(&request.body)?;
+            let mut state = self.authenticator.lock().unwrap();
+            let transaction = data["session_id"]
+                .as_str()
+                .and_then(|id| state.sessions.get(id))
+                .cloned();
+            if let Some(transaction) = transaction
+                && let Some((code, approved)) = state.transactions.get_mut(&transaction)
+                && data["entropy"].as_u64().map(|n| n.to_string()).as_ref() == Some(code)
+            {
+                *approved = true;
+                return json_reply(200, json!({"approved":true}));
+            }
+            return json_reply(400, json!({"approved":false}));
+        }
         if request.method == "POST" && path == "/__control" {
             let data: Value = serde_json::from_slice(&request.body)?;
             let failure = data.get("failure").and_then(Value::as_str);
@@ -104,6 +169,19 @@ impl TestServer {
             );
         }
         let reply = self.backend.dispatch(request);
+        if matches!(path, "/common/GetOneTimeCode" | "/common/SAS/BeginAuth")
+            && let Ok(response) = &reply
+            && response.status == 200
+            && let Ok(data) = serde_json::from_slice::<Value>(&response.body)
+            && let Some(id) = data["SessionId"]
+                .as_str()
+                .or_else(|| data["RemoteNgcParams"]["SessionIdentifier"].as_str())
+        {
+            let mut state = self.authenticator.lock().unwrap();
+            if let Some(transaction) = state.last_transaction.take() {
+                state.sessions.insert(id.into(), transaction);
+            }
+        }
         for event in self.backend.take_protocol_events() {
             self.event(event);
         }

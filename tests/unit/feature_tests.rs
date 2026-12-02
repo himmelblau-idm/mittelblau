@@ -1503,3 +1503,126 @@ fn uncertain_delivery_failures_are_bounded_without_bricking_totp_retry() -> Resu
     );
     Ok(())
 }
+
+#[test]
+fn authenticator_password_and_remote_ngc_require_callback_approval() -> Result<()> {
+    for remote in [false, true] {
+        let (_dir, mut server, clock) = backend()?;
+        let delivery = Arc::new(Delivery::default());
+        let mut configured = policy()?;
+        configured.totp = None;
+        configured.remote_ngc = remote;
+        configured.delivery_methods = vec![DeliveryMethod {
+            id: "PhoneAppNotification".into(),
+            display: "Authenticator".into(),
+        }];
+        server.set_authentication(configured)?;
+        server.set_delivery_provider(delivery.clone());
+        let page = if remote {
+            authorize(&mut server)?
+        } else {
+            password_login(&mut server)?
+        };
+        let challenge = if remote {
+            let credentials = json_reply(server.dispatch(&request("POST", "/common/GetCredentialType", json!({"username":USER,"flowToken":page["sFT"],"originalRequest":page["sCtx"],"isRemoteNGCSupported":true})))?)?;
+            assert_eq!(credentials["Credentials"]["HasRemoteNGC"], true);
+            let mut req = request(
+                "POST",
+                "/common/GetOneTimeCode",
+                json!({"Channel":"Authenticator","OldDeviceCode":credentials["Credentials"]["RemoteNgcParams"]["SessionIdentifier"],"FlowToken":page["sFT"],"OriginalRequest":page["sCtx"]}),
+            );
+            req.headers
+                .insert("canary".into(), field(&page, "canary")?.into());
+            let result = json_reply(server.dispatch(&req)?)?;
+            json!({"SessionId":result["RemoteNgcParams"]["SessionIdentifier"],"Entropy":result["RemoteNgcParams"]["Entropy"],"FlowToken":page["sFT"],"Ctx":page["sCtx"]})
+        } else {
+            begin(&mut server, &page, "PhoneAppNotification")?
+        };
+        assert_eq!(
+            delivery.code.lock().unwrap().as_str(),
+            challenge["Entropy"].to_string()
+        );
+        if !remote {
+            // The displayed number is not accepted as an OTP on the browser channel.
+            let mut req = request(
+                "POST",
+                "/common/SAS/EndAuth",
+                json!({"Method":"EndAuth","SessionId":challenge["SessionId"],"AuthMethodId":"PhoneAppNotification","FlowToken":challenge["FlowToken"],"Ctx":challenge["Ctx"],"AdditionalAuthData":challenge["Entropy"].to_string()}),
+            );
+            req.headers
+                .insert("canary".into(), field(&page, "canary")?.into());
+            assert_eq!(server.dispatch(&req)?.status, 400);
+        }
+        let poll = |server: &mut EntraServer| -> Result<Value> {
+            if remote {
+                let mut req = request(
+                    "POST",
+                    &format!(
+                        "/common/GetSessionState?code={}",
+                        field(&challenge, "SessionId")?
+                    ),
+                    json!({"DeviceCode":challenge["SessionId"]}),
+                );
+                req.headers
+                    .insert("canary".into(), field(&page, "canary")?.into());
+                json_reply(server.dispatch(&req)?)
+            } else {
+                let mut req = request(
+                    "GET",
+                    "/common/SAS/EndAuth?authMethodId=PhoneAppNotification&pollCount=1",
+                    Value::Null,
+                );
+                for (header, key) in [
+                    ("x-ms-sessionid", "SessionId"),
+                    ("x-ms-flowtoken", "FlowToken"),
+                    ("x-ms-ctx", "Ctx"),
+                ] {
+                    req.headers
+                        .insert(header.into(), field(&challenge, key)?.into());
+                }
+                json_reply(server.dispatch(&req)?)
+            }
+        };
+        let pending = poll(&mut server)?;
+        assert_eq!(
+            if remote {
+                pending["AuthorizationState"].clone()
+            } else {
+                pending["Success"].clone()
+            },
+            if remote { json!(0) } else { json!(false) }
+        );
+        delivery.status.store(1, Ordering::SeqCst);
+        clock.fetch_add(5, Ordering::SeqCst);
+        let approved = poll(&mut server)?;
+        let finished = if remote {
+            assert_eq!(approved["AuthorizationState"], 2);
+            let completion = form(
+                "/common/login",
+                &[
+                    ("code", field(&challenge, "SessionId")?),
+                    ("psRNGCSLK", field(&challenge, "SessionId")?),
+                    ("psRNGCEntropy", &challenge["Entropy"].to_string()),
+                    ("login", USER),
+                    ("loginfmt", USER),
+                    ("flowToken", field(&page, "sFT")?),
+                    ("ctx", field(&page, "sCtx")?),
+                    ("canary", field(&page, "canary")?),
+                ],
+            );
+            let reply = server.dispatch(&completion)?;
+            assert_eq!(server.dispatch(&completion)?.status, 400);
+            reply
+        } else {
+            process(&mut server, &page, &approved, "PhoneAppNotification")?
+        };
+        let token = redeem(&mut server, finished)?;
+        let claims = inspect_jwt(field(&token, "access_token")?)?.1;
+        assert!(claims["amr"].as_array().unwrap().contains(&json!("ngcmfa")));
+        assert_eq!(
+            claims["amr"].as_array().unwrap().contains(&json!("pwd")),
+            !remote
+        );
+    }
+    Ok(())
+}

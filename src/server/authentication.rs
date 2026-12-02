@@ -220,7 +220,7 @@ pub enum DeliveryStatus {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct DeliveryMethod {
-    /// OneWaySMS, ConsolidatedTelephony, EmailOTP, or TwoWayVoice{Mobile,AlternateMobile,Office}.
+    /// OneWaySMS, ConsolidatedTelephony, EmailOTP, PhoneAppNotification, or TwoWayVoice{Mobile,AlternateMobile,Office}.
     pub id: String,
     /// A masked destination suitable for returning to the client.
     pub display: String,
@@ -240,6 +240,9 @@ pub struct AuthenticationPolicy {
     pub password_change_required: bool,
     pub security_keys: Vec<SecurityKey>,
     pub delivery_methods: Vec<DeliveryMethod>,
+    /// Enable Remote NGC passwordless authentication with an enrolled notification provider.
+    #[serde(default)]
+    pub remote_ngc: bool,
 }
 impl Default for AuthenticationPolicy {
     fn default() -> Self {
@@ -253,6 +256,7 @@ impl Default for AuthenticationPolicy {
             password_change_required: false,
             security_keys: vec![],
             delivery_methods: vec![],
+            remote_ngc: false,
         }
     }
 }
@@ -290,6 +294,10 @@ struct MfaSession {
     complete: bool,
     attempts: u8,
     last_poll: u64,
+    #[serde(default)]
+    entropy: u8,
+    #[serde(default)]
+    remote_ngc: bool,
 }
 fn normalized_method(method: &str) -> &str {
     if method == "ConsolidatedTelephony" {
@@ -383,7 +391,8 @@ impl EntraServer {
             ensure!(
                 matches!(
                     method.id.as_str(),
-                    "OneWaySMS"
+                    "PhoneAppNotification"
+                        | "OneWaySMS"
                         | "ConsolidatedTelephony"
                         | "EmailOTP"
                         | "TwoWayVoiceMobile"
@@ -544,6 +553,129 @@ impl EntraServer {
             "text/html",
         ))
     }
+
+    fn notification_available(&self) -> bool {
+        self.authentication.provider.is_some()
+            && self
+                .authentication
+                .policy
+                .delivery_methods
+                .iter()
+                .any(|method| method.id == "PhoneAppNotification")
+    }
+    pub(super) fn remote_ngc_begin(&mut self, request: &Request, data: &Value) -> Result<Reply> {
+        require(
+            self.authentication.policy.remote_ngc && self.notification_available(),
+            Failure::InvalidGrant,
+            "Remote NGC unavailable",
+        )?;
+        require(
+            field(data, "Channel")? == "Authenticator",
+            Failure::InvalidRequest,
+            "invalid NGC channel",
+        )?;
+        let id = field(data, "OldDeviceCode")?.to_owned();
+        let login = self
+            .sessions
+            .get(&id)
+            .ok_or_else(|| reject(Failure::InvalidGrant, "unknown NGC session"))?;
+        require(
+            login.flow == field(data, "FlowToken")?
+                && login.context == field(data, "OriginalRequest")?
+                && login.canary == parameter(&request.headers, "canary")?,
+            Failure::InvalidGrant,
+            "NGC state mismatch",
+        )?;
+        let login = self
+            .sessions
+            .remove(&id)
+            .ok_or_else(|| reject(Failure::InvalidGrant, "unknown NGC session"))?;
+        let flow = login.flow.clone();
+        let context = login.context.clone();
+        self.start_mfa(id.clone(), login)?;
+        // Remote NGC retains the browser's original flow/context throughout polling.
+        let session = self.authentication.pending.get_mut(&id).unwrap();
+        session.login.flow = flow.clone();
+        session.login.context = context.clone();
+        session.login.canary = parameter(&request.headers, "canary")?.into();
+        let begin = json!({"Method":"BeginAuth","AuthMethodId":"PhoneAppNotification","flowToken":flow,"ctx":context});
+        self.begin_auth(request, &begin)?;
+        let session = self.authentication.pending.get_mut(&id).unwrap();
+        session.login.flow = flow;
+        session.login.context = context;
+        session.remote_ngc = true;
+        Reply::json(json!({"RemoteNgcParams":{"SessionIdentifier":id,"Entropy":session.entropy}}))
+    }
+    pub(super) fn remote_ngc_poll(
+        &mut self,
+        request: &Request,
+        data: &Value,
+        query: &HashMap<String, String>,
+    ) -> Result<Reply> {
+        let id = field(data, "DeviceCode")?;
+        require(
+            parameter(query, "code")? == id,
+            Failure::InvalidGrant,
+            "NGC code mismatch",
+        )?;
+        let session = self
+            .authentication
+            .pending
+            .get(id)
+            .ok_or_else(|| reject(Failure::InvalidGrant, "unknown NGC session"))?;
+        require(
+            session.remote_ngc && session.login.canary == parameter(&request.headers, "canary")?,
+            Failure::InvalidGrant,
+            "NGC state mismatch",
+        )?;
+        let mut poll = Request {
+            method: request.method.clone(),
+            target: request.target.clone(),
+            headers: request.headers.clone(),
+            body: request.body.clone(),
+        };
+        poll.headers.insert("x-ms-sessionid".into(), id.into());
+        poll.headers
+            .insert("x-ms-flowtoken".into(), session.login.flow.clone());
+        poll.headers
+            .insert("x-ms-ctx".into(), session.login.context.clone());
+        let response = self.poll_auth(
+            &poll,
+            &HashMap::from([("authMethodId".into(), "PhoneAppNotification".into())]),
+        )?;
+        let result: Value = serde_json::from_slice(&response.body)?;
+        Reply::json(
+            json!({"AuthorizationState":if result["Success"] == true {2} else if result["Retry"] == true {0} else {1}}),
+        )
+    }
+    pub(super) fn remote_ngc_login(&mut self, form: &HashMap<String, String>) -> Result<Reply> {
+        let id = parameter(form, "psRNGCSLK")?;
+        let session = self
+            .authentication
+            .pending
+            .get(id)
+            .ok_or_else(|| reject(Failure::InvalidGrant, "unknown NGC session"))?;
+        require(
+            session.remote_ngc
+                && session.complete
+                && parameter(form, "code")? == id
+                && parameter(form, "flowToken")? == session.login.flow
+                && parameter(form, "ctx")? == session.login.context
+                && parameter(form, "canary")? == session.login.canary
+                && parameter(form, "login")?.eq_ignore_ascii_case(&self.config.user)
+                && parameter(form, "loginfmt")?.eq_ignore_ascii_case(&self.config.user)
+                && parameter(form, "psRNGCEntropy")? == session.entropy.to_string(),
+            Failure::InvalidGrant,
+            "NGC incomplete or state mismatch",
+        )?;
+        let mut session = self.authentication.pending.remove(id).unwrap();
+        session
+            .login
+            .selection
+            .amr
+            .extend(["ngcmfa".into(), "mfa".into()]);
+        self.finish_login(id.into(), session.login)
+    }
     pub(super) fn credential_type(&self, data: &Value) -> Result<Reply> {
         let policy = &self.authentication.policy;
         let has_tap = self.tap_available()? && policy.tap_passwordless;
@@ -571,11 +703,23 @@ impl EntraServer {
         } else {
             None
         };
+        let remote = self.authentication.policy.remote_ngc
+            && self.notification_available()
+            && data["isRemoteNGCSupported"] == true
+            && field(data, "username")?.eq_ignore_ascii_case(&self.config.user);
+        let remote_id = self
+            .sessions
+            .iter()
+            .find(|(_, session)| {
+                data["flowToken"] == session.flow && data["originalRequest"] == session.context
+            })
+            .map(|(id, _)| id.clone());
         Reply::json(
             json!({"IfExistsResult":if field(data,"username")?.eq_ignore_ascii_case(&self.config.user) {0} else {1},
             "ThrottleStatus":0,"Credentials":{"PrefCredential":if has_tap {13} else if fido {2} else {1},
             "FederationRedirectUrl":federation_url,
-            "HasPassword":policy.password.is_some() || self.authentication.credentials.is_some(),"HasAccessPass":has_tap,"HasFido":fido,"HasRemoteNGC":false,
+            "HasPassword":policy.password.is_some() || self.authentication.credentials.is_some(),"HasAccessPass":has_tap,"HasFido":fido,"HasRemoteNGC":remote && remote_id.is_some(),
+            "RemoteNgcParams":if remote { remote_id.map(|id| json!({"SessionIdentifier":id,"Entropy":0})) } else {None},
             "FidoParams":if fido { json!({"AllowList":self.fido_allow_list(),"HasCrossDeviceCapablePasskey":false}) } else {Value::Null}}}),
         )
     }
@@ -673,6 +817,8 @@ impl EntraServer {
                 complete: false,
                 attempts: 0,
                 last_poll: 0,
+                entropy: 0,
+                remote_ngc: false,
             },
         );
         Ok(result)
@@ -691,7 +837,7 @@ impl EntraServer {
         Reply::json(
             json!({"Success":success,"Retry":retry,"Message":if success {""} else {"Verification pending or invalid code"},
             "SessionId":session.id,"AuthMethodId":session.method,"ResultValue":if success {"Success"} else if retry {"AuthenticationPending"} else {"AuthenticationFailed"},
-            "Ctx":session.login.context,"FlowToken":session.login.flow,"Entropy":0}),
+            "Ctx":session.login.context,"FlowToken":session.login.flow,"Entropy":session.entropy}),
         )
     }
     pub(super) fn begin_auth(&mut self, request: &Request, data: &Value) -> Result<Reply> {
@@ -725,6 +871,12 @@ impl EntraServer {
             Failure::InvalidGrant,
             "MFA already begun",
         )?;
+        let entropy = loop {
+            let byte = random::<1>()?[0];
+            if byte < 180 {
+                break 10 + byte % 90;
+            }
+        };
         let next_flow = handle()?;
         let next_context = handle()?;
         let time = self.time()?;
@@ -749,7 +901,11 @@ impl EntraServer {
                     break n % 1_000_000;
                 }
             };
-            let code = format!("{n:06}");
+            let code = if method == "PhoneAppNotification" {
+                entropy.to_string()
+            } else {
+                format!("{n:06}")
+            };
             let sent = self
                 .authentication
                 .provider
@@ -771,6 +927,7 @@ impl EntraServer {
             .pending
             .get_mut(&id)
             .ok_or_else(|| reject(Failure::InvalidGrant, "unknown MFA session"))?;
+        session.entropy = entropy;
         session.method = Some(method.into());
         session.login.flow = next_flow;
         session.login.context = next_context;
@@ -801,6 +958,7 @@ impl EntraServer {
         require(
             field(data, "SessionId")? == id
                 && session.method.as_deref() == Some(field(data, "AuthMethodId")?)
+                && session.method.as_deref() != Some("PhoneAppNotification")
                 && !session
                     .method
                     .as_deref()
@@ -859,7 +1017,7 @@ impl EntraServer {
             .ok_or_else(|| reject(Failure::InvalidGrant, "unknown MFA session"))?;
         let method = session.method.as_deref().unwrap_or("");
         require(
-            method.starts_with("TwoWayVoice")
+            (method.starts_with("TwoWayVoice") || method == "PhoneAppNotification")
                 && parameter(query, "authMethodId")? == method
                 && !session.complete
                 && session.attempts < 60,
@@ -882,8 +1040,10 @@ impl EntraServer {
         {
             DeliveryStatus::Approved => {
                 session.complete = true;
-                session.login.flow = handle()?;
-                session.login.context = handle()?;
+                if !session.remote_ngc {
+                    session.login.flow = handle()?;
+                    session.login.context = handle()?;
+                }
                 Self::mfa_response(session, true, false)
             }
             DeliveryStatus::Pending => Self::mfa_response(session, false, true),
@@ -954,6 +1114,8 @@ impl EntraServer {
         session.login.selection.amr.extend([
             if method.starts_with("TwoWayVoice") {
                 "tel"
+            } else if method == "PhoneAppNotification" {
+                "ngcmfa"
             } else if method == "PhoneAppOTP" {
                 "otp"
             } else {
@@ -1001,6 +1163,8 @@ impl EntraServer {
                     complete: false,
                     attempts: 0,
                     last_poll: 0,
+                    entropy: 0,
+                    remote_ngc: false,
                 },
             );
         }

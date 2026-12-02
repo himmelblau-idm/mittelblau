@@ -67,7 +67,7 @@ python3 tests/interop/inventory.py --source /path/to/libhimmelblau-0.8.47/src \
 
 Reports distinguish `libhimmelblau`, `fixture` browser/approval requests, and
 `probe` requests. For private continuations that cannot be reached because a
-prerequisite is unsupported (Remote NGC, personal accounts, AD FS, auto-submit
+prerequisite is unsupported (personal accounts, AD FS, auto-submit
 wrappers and the second SSH-certificate step), CI **attempts the request shape
 locally and requires rejection**. These are not reported as execution of private
 client code. The gate is source/request-shape accountability, not instrumented
@@ -129,3 +129,6 @@ For the SDK's legacy time-bound cookie, the scenario checks cookie structure and
 issued time only. For its nonce-bound cookie, the scenario obtains a real server
 nonce and authorizes through the public endpoint, verifying the proof and nonce.
 No cookie-verification test backdoor is installed in the library or test server.
+
+`authenticator` and `ngc` exercise password + number matching and passwordless
+Remote NGC using the test-only entropy relay. See [provider contract](../../docs/AUTHENTICATOR.md).

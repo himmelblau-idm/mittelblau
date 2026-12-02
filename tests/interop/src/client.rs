@@ -82,6 +82,7 @@ pub async fn run(directory: &Path, scenario: &str) -> Result<()> {
     };
     let method = match scenario {
         "totp" | "password-change" => "PhoneAppOTP",
+        "authenticator" | "ngc" => "PhoneAppNotification",
         "sms" => "OneWaySMS",
         "telephony" => "ConsolidatedTelephony",
         "voice" | "voice-denied" => "TwoWayVoiceOffice",
@@ -92,13 +93,20 @@ pub async fn run(directory: &Path, scenario: &str) -> Result<()> {
         _ => anyhow::bail!("unknown client scenario"),
     };
     let mut options = vec![AuthOption::NoDAGFallback, AuthOption::ForceMFA];
+    if scenario == "ngc" {
+        options.push(AuthOption::Passwordless);
+    }
     if scenario == "fido" {
         options.push(AuthOption::PasswordlessSecurityKey);
     }
     let mut flow = app
         .initiate_acquire_token_by_mfa_flow(
             USER,
-            Some(password),
+            if scenario == "ngc" {
+                None
+            } else {
+                Some(password)
+            },
             vec!["https://graph.microsoft.com/User.Read"],
             None,
             &options,
@@ -112,7 +120,46 @@ pub async fn run(directory: &Path, scenario: &str) -> Result<()> {
         "unexpected fallback/method {}",
         flow.mfa_method()
     );
-    let token = if scenario.starts_with("voice") {
+    let token = if matches!(scenario, "authenticator" | "ngc") {
+        ensure!(
+            matches!(
+                app.acquire_token_by_mfa_flow(USER, None, Some(1), &mut flow)
+                    .await,
+                Err(MsalError::MFAPollContinue)
+            ),
+            "Authenticator must await approval"
+        );
+        let entropy: u8 = flow
+            .msg
+            .split("number '")
+            .nth(1)
+            .context("missing displayed number")?
+            .split("'")
+            .next()
+            .unwrap()
+            .parse()?;
+        ensure!(
+            http()?
+                .post("https://login.microsoftonline.com/__authenticator")
+                .json(&json!({"session_id":flow.session_id,"entropy":0}))
+                .send()
+                .await?
+                .status()
+                .as_u16()
+                == 400,
+            "wrong number accepted"
+        );
+        http()?
+            .post("https://login.microsoftonline.com/__authenticator")
+            .json(&json!({"session_id":flow.session_id,"entropy":entropy}))
+            .send()
+            .await?
+            .error_for_status()?;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        app.acquire_token_by_mfa_flow(USER, None, Some(2), &mut flow)
+            .await
+            .map_err(client_error)?
+    } else if scenario.starts_with("voice") {
         ensure!(
             matches!(
                 app.acquire_token_by_mfa_flow(USER, None, Some(1), &mut flow)

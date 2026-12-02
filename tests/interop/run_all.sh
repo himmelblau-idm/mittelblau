@@ -4,7 +4,7 @@ binary=${1:?usage: run_all.sh /path/to/mittelblau-client-interop}
 failed=0
 outcomes=$(mktemp)
 trap 'rm -f "$outcomes"' EXIT
-for scenario in totp password password-change tap tap-stepup sms telephony voice voice-mobile voice-alternate voice-denied fido device broker rejections; do
+for scenario in authenticator ngc totp password password-change tap tap-stepup sms telephony voice voice-mobile voice-alternate voice-denied fido device broker rejections; do
   echo "Running libhimmelblau → Mittelblau: $scenario"
   if timeout 240s "$(dirname "$0")/run.sh" "$binary" "$scenario"; then
     printf '{"scenario":"%s","passed":true}\n' "$scenario" >> "$outcomes"
