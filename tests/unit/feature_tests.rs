@@ -1885,3 +1885,24 @@ fn ngc_review_other_mfa_methods_keep_zero_entropy() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn legacy_tap_rejects_invalid_lengths_without_panicking_or_poisoning_logins() -> Result<()> {
+    let (_directory, mut server, _clock) = backend()?;
+    let expected = server.config.tap.clone();
+    assert!(!expected.is_empty());
+    for candidate in [
+        String::new(),
+        expected[..expected.len() - 1].to_string(),
+        format!("{expected}x"),
+        "é".repeat(expected.len()),
+        "x".repeat(expected.len()),
+    ] {
+        assert!(!server.verify_tap(&candidate)?, "invalid TAP was accepted");
+        assert!(
+            server.verify_tap(&expected)?,
+            "valid TAP failed after rejection"
+        );
+    }
+    Ok(())
+}
