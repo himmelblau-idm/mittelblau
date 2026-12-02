@@ -144,3 +144,97 @@ impl DirectoryServer {
         Ok(reply)
     }
 }
+
+/// Current descriptive data for a principal already selected by immutable ID.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirectoryProfile {
+    pub user: String,
+    pub display_name: String,
+    pub group: String,
+    pub group_name: String,
+    pub extra_groups: Vec<(String, String)>,
+}
+
+impl EntraServer {
+    /// Apply authoritative directory changes without resetting login counters.
+    /// Existing grants are revoked on a change; object/tenant/device IDs and
+    /// service/client configuration cannot be modified through this method.
+    pub fn update_directory_profile(&mut self, profile: DirectoryProfile) -> Result<()> {
+        ensure!(
+            self.authentication.credentials.is_some(),
+            "directory provider required"
+        );
+        ensure!(
+            !profile.user.is_empty() && !profile.group.is_empty(),
+            "incomplete directory profile"
+        );
+        ensure!(
+            self.persistence
+                .as_ref()
+                .is_none_or(|p| p.directory_binding),
+            "directory updates require directory-bound storage"
+        );
+        if self.config.user == profile.user
+            && self.config.display_name == profile.display_name
+            && self.config.group == profile.group
+            && self.config.group_name == profile.group_name
+            && self.config.extra_groups == profile.extra_groups
+        {
+            return Ok(());
+        }
+        self.config.user = profile.user;
+        self.config.display_name = profile.display_name;
+        self.config.group = profile.group;
+        self.config.group_name = profile.group_name;
+        self.config.extra_groups = profile.extra_groups;
+        self.authentication.clear_pending();
+        self.oauth.clear_device_authorizations();
+        self.sessions.clear();
+        self.codes.clear();
+        self.refresh.clear();
+        self.access.clear();
+        self.prts.clear();
+        self.nonces.clear();
+        self.mark_dirty();
+        if let Err(error) = self.checkpoint() {
+            self.storage_faulted = true;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Install an administrator-owned RSA signing key. Call before persistence
+    /// restoration on first start, and verify the restored key against configured
+    /// public material when using external key management. Private key bytes
+    /// stay within the ordinary encrypted snapshot boundary.
+    ///
+    /// This operation revokes grants and retains the old public key for one hour.
+    pub fn set_signing_key(&mut self, key: PKey<Private>) -> Result<()> {
+        ensure!(
+            key.id() == openssl::pkey::Id::RSA && key.bits() >= 2048,
+            "signing requires RSA with at least 2048 bits"
+        );
+        let replacement = JwsRs256Signer::from_rs256_der(&key.private_key_to_der()?)?;
+        let old = serde_json::to_value(self.signer.public_key_as_jwk()?)?;
+        let new = serde_json::to_value(replacement.public_key_as_jwk()?)?;
+        if old == new {
+            return Ok(());
+        }
+        self.oauth.retired_keys.push((old, self.time()? + 3600));
+        self.signer = replacement;
+        self.authentication.clear_pending();
+        self.oauth.clear_device_authorizations();
+        self.sessions.clear();
+        self.codes.clear();
+        self.refresh.clear();
+        self.access.clear();
+        self.prts.clear();
+        self.nonces.clear();
+        self.mark_dirty();
+        if let Err(error) = self.checkpoint() {
+            self.storage_faulted = true;
+            return Err(error);
+        }
+        Ok(())
+    }
+}

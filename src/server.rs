@@ -9,7 +9,7 @@ pub mod directory;
 mod graph;
 mod oauth;
 mod password_change;
-mod storage;
+pub mod storage;
 use crate::crypto::*;
 #[cfg(test)]
 use anyhow::Context;
@@ -279,6 +279,19 @@ fn resource_id(audience: &str) -> &str {
         audience
     }
 }
+fn service_authority(value: &str) -> Result<Url> {
+    let parsed = Url::parse(&format!("https://{value}"))?;
+    ensure!(
+        parsed.host_str().is_some()
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.path() == "/"
+            && parsed.query().is_none()
+            && parsed.fragment().is_none(),
+        "invalid service authority"
+    );
+    Ok(parsed)
+}
 impl ServerConfig {
     fn validate(&self) -> Result<()> {
         ensure!(self.group_page_size > 0, "nonzero group page size required");
@@ -286,6 +299,9 @@ impl ServerConfig {
             self.hosts.len() == 4 && self.hosts.iter().all(|h| !h.is_empty()),
             "four service hosts required"
         );
+        for host in &self.hosts {
+            service_authority(host)?;
+        }
         ensure!(
             !self.domain.is_empty() && !self.user.is_empty(),
             "identity required"
@@ -922,12 +938,14 @@ impl EntraServer {
         } else {
             Value::Null
         };
-        let host = parameter(&request.headers, "host")?
-            .split(':')
-            .next()
-            .unwrap_or("");
+        let host = service_authority(parameter(&request.headers, "host")?)?;
         require(
-            self.config.hosts.iter().any(|value| value == host),
+            self.config.hosts.iter().any(|value| {
+                service_authority(value).is_ok_and(|expected| {
+                    expected.host_str() == host.host_str()
+                        && expected.port_or_known_default() == host.port_or_known_default()
+                })
+            }),
             Failure::NotFound,
             "unknown host",
         )?;
