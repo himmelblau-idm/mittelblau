@@ -134,7 +134,7 @@ pub async fn run(directory: &Path, scenario: &str) -> Result<()> {
             .split("number '")
             .nth(1)
             .context("missing displayed number")?
-            .split("'")
+            .split('\'')
             .next()
             .unwrap()
             .parse()?;
