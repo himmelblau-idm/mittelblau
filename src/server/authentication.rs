@@ -477,6 +477,7 @@ impl EntraServer {
         } else {
             self.authentication.policy.legacy_tap
                 && !self.config.tap.is_empty()
+                && value.len() == self.config.tap.len()
                 && memcmp::eq(value.as_bytes(), self.config.tap.as_bytes())
         };
         self.record_login(valid)?;
