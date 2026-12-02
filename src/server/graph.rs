@@ -8,6 +8,7 @@ impl EntraServer {
         json!({"id":self.config.oid,"displayName":self.config.display_name,"userPrincipalName":self.config.user,
             "onPremisesSamAccountName":self.oauth.user_attributes.get("onPremisesSamAccountName").unwrap_or(&Value::Null),
             "onPremisesExtensionAttributes":self.oauth.user_attributes.get("onPremisesExtensionAttributes").cloned().unwrap_or_else(||json!({})),
+            "onPremisesSecurityIdentifier":self.oauth.user_attributes.get("onPremisesSecurityIdentifier").unwrap_or(&Value::Null),
             "accountEnabled":true})
     }
     /// Directory attributes are supplied by the embedding provider. Authentication
@@ -19,7 +20,9 @@ impl EntraServer {
                 .as_object()
                 .is_some_and(|object| object.keys().all(|key| matches!(
                     key.as_str(),
-                    "onPremisesSamAccountName" | "onPremisesExtensionAttributes"
+                    "onPremisesSamAccountName"
+                        | "onPremisesExtensionAttributes"
+                        | "onPremisesSecurityIdentifier"
                 ))),
             "unsupported user attribute"
         );
