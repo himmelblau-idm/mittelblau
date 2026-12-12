@@ -20,6 +20,16 @@ static TAP; disable `legacy_tap` when configuring password/MFA accounts.
 configuration. Embedders using new policies or directory partitions should
 configure their EntraServer and use `serve_with_backend` or call `dispatch` from their transport.
 
+Open the authorize URL in a browser to sign in with the methods enrolled for the
+configured principal. The interactive page supports account hints, password,
+Temporary Access Pass, MFA, WebAuthn and required local password changes. It
+returns a query-mode authorization code to the registered callback. API clients
+can continue to drive the ESTS configuration and endpoints directly.
+
+The [browser CI](tests/browser/) drives Chromium against a loopback HTTPS
+fixture and redeems the observed redirect using published libhimmelblau. It also
+exercises a generic OIDC client with a loopback redirect and nonce.
+
 See [implementation status](IMPLEMENTATION.md), the [source research and complete
 TODO proposal](docs/RESEARCH.md), and the original [design](DESIGN.md).
 The disposable [test server](tests/test-server/) is a separate consumer of the

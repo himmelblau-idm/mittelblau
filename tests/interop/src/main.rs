@@ -125,6 +125,7 @@ async fn main() -> Result<()> {
                 incoming.respond(response)?;
             }
         }
+        "browser-client" => client::browser_client(scenario).await?,
         "client" => {
             client::run(directory, scenario).await?;
             println!("PASS published libhimmelblau 0.8.47: {scenario}");

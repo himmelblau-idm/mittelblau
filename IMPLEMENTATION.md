@@ -24,6 +24,14 @@ cooldowns, delivery limits and challenge state survive snapshots. Microsoft
 Authenticator number matching supports password + notification and passwordless Remote NGC.
 The embedder supplies an authenticated DeliveryProvider callback; no mobile app or Microsoft push gateway is implemented.
 
+The authorize endpoint serves an interactive Mittelblau page when the request
+accepts HTML. It uses credential discovery, MFA challenges and token issuance
+from the same principal partition as the API. A login hint selects the initial
+account and the user can switch accounts before authenticating. Cancelling a
+live attempt consumes its challenge and returns `access_denied` with the client
+state. Browser sign-in uses preconfigured client consent and creates no persistent
+browser SSO session.
+
 FIDO bootstrap preserves the initiating page state. Assertion verification checks
 P-256/RSA signatures, origin/RP, challenge, presence/verification, optional user
 handle and counter. Enrollment is a trusted embedding API, not an unauthenticated

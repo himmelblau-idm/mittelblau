@@ -1954,3 +1954,71 @@ fn malformed_restored_mfa_code_hash_is_rejected() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn browser_cancel_requires_a_live_matching_flow_and_preserves_oauth_state() -> Result<()> {
+    let (_directory, mut server, clock) = backend()?;
+    let mut req = request(
+        "GET",
+        "/common/oauth2/v2.0/authorize?client_id=ci&response_type=code&redirect_uri=http://localhost:8765/callback&state=opaque%2Bstate",
+        Value::Null,
+    );
+    req.headers.insert("accept".into(), "text/html".into());
+    let first = config(server.dispatch(&req)?)?;
+    let second = config(server.dispatch(&req)?)?;
+
+    let cancel = |page: &Value, canary: &Value| {
+        form(
+            "/common/browser/cancel",
+            &[
+                ("hpgrequestid", page["sessionId"].as_str().unwrap()),
+                ("flowToken", page["sFT"].as_str().unwrap()),
+                ("ctx", page["sCtx"].as_str().unwrap()),
+                ("canary", canary.as_str().unwrap()),
+            ],
+        )
+    };
+    assert_eq!(
+        server.dispatch(&cancel(&first, &second["canary"]))?.status,
+        400
+    );
+    let valid = cancel(&first, &first["canary"]);
+    let reply = server.dispatch(&valid)?;
+    assert_eq!(reply.status, 302);
+    assert!(reply.headers.iter().any(|(k, v)| k == "Location"
+        && v == "http://localhost:8765/callback?error=access_denied&state=opaque%2Bstate"));
+    assert_eq!(server.dispatch(&valid)?.status, 400);
+    assert_eq!(server.sessions.len(), 1);
+    clock.fetch_add(301, Ordering::SeqCst);
+    assert_eq!(
+        server.dispatch(&cancel(&second, &second["canary"]))?.status,
+        400
+    );
+    assert!(server.sessions.is_empty() && server.codes.is_empty());
+    Ok(())
+}
+
+#[test]
+fn browser_silent_sign_in_validates_callback_without_creating_a_session() -> Result<()> {
+    let (_directory, mut server, _) = backend()?;
+    let mut req = request(
+        "GET",
+        "/common/oauth2/v2.0/authorize?client_id=ci&response_type=code&redirect_uri=http://localhost:8765/callback&prompt=none&state=ci",
+        Value::Null,
+    );
+    req.headers.insert("accept".into(), "text/html".into());
+    req.headers
+        .insert("sec-fetch-mode".into(), "navigate".into());
+    let reply = server.dispatch(&req)?;
+    assert_eq!(reply.status, 302);
+    assert!(reply.headers.iter().any(|(k, v)| k == "Location"
+        && v == "http://localhost:8765/callback?error=login_required&state=ci"));
+
+    req.target = req.target.replace("/callback", "/unregistered");
+    let reply = server.dispatch(&req)?;
+    assert_eq!(reply.status, 400);
+    assert!(!reply.headers.iter().any(|(k, _)| k == "Location"));
+    assert!(String::from_utf8(reply.body)?.contains("Sign-in ended"));
+    assert!(server.sessions.is_empty() && server.codes.is_empty());
+    Ok(())
+}

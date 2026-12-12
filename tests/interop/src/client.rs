@@ -58,6 +58,67 @@ pub fn fido_assertion(directory: &Path, flow: &MFAAuthContinue, count: u32) -> R
     signer.update(&openssl::sha::sha256(&client))?;
     Ok(json!({"id":url64(b"interop-security-key"),"clientDataJSON":url64(&client),"authenticatorData":url64(&auth),"signature":url64(&signer.sign_to_vec()?)}).to_string())
 }
+/// The SDK owns the state and verifier. Only the authorize URL and observed
+/// callback cross the pipe to the browser driver.
+pub async fn browser_client(scenario: &str) -> Result<()> {
+    use std::io::Write;
+    let app = app()?;
+    let flow = app
+        .initiate_authorization_code_pkce_flow(
+            vec!["https://enrollment.manage.microsoft.com/.default"],
+            "https://login.microsoftonline.com/applebroker/msauth",
+        )
+        .map_err(client_error)?;
+    let mut url = url::Url::parse(flow.auth_url())?;
+    url.query_pairs_mut().append_pair("prompt", "login");
+    if scenario != "password" {
+        url.query_pairs_mut().append_pair("login_hint", USER);
+    }
+    if !matches!(scenario, "password" | "password-change") {
+        url.query_pairs_mut().append_pair("amr_values", "ngcmfa");
+    }
+    println!("{url}");
+    std::io::stdout().flush()?;
+    let mut callback = String::new();
+    std::io::stdin().read_line(&mut callback)?;
+    let callback = callback.trim();
+    let token = app
+        .acquire_token_by_authorization_code_pkce_flow(&flow, callback)
+        .await
+        .map_err(client_error)?;
+    ensure!(
+        token.spn().map_err(client_error)? == USER
+            && token.tenant_id().map_err(client_error)? == TENANT,
+        "unexpected browser identity"
+    );
+    ensure!(
+        token.amr_mfa().map_err(client_error)?
+            == !matches!(scenario, "password" | "password-change"),
+        "unexpected browser MFA claim"
+    );
+    ensure!(
+        !token.refresh_token.is_empty(),
+        "missing browser refresh token"
+    );
+    let (_, claims) = mittelblau::crypto::inspect_jwt(
+        token
+            .access_token
+            .as_deref()
+            .context("missing access token")?,
+    )?;
+    ensure!(
+        claims["aud"] == "https://enrollment.manage.microsoft.com",
+        "unexpected browser audience"
+    );
+    ensure!(
+        app.acquire_token_by_authorization_code_pkce_flow(&flow, callback)
+            .await
+            .is_err(),
+        "browser authorization code reused"
+    );
+    Ok(())
+}
+
 pub async fn run(directory: &Path, scenario: &str) -> Result<()> {
     if scenario == "broker" {
         return crate::broker::run(directory).await;

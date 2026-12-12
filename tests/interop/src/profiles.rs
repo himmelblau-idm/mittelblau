@@ -66,12 +66,12 @@ pub fn backend(directory: &Path, scenario: &str) -> Result<EntraServer> {
         ..Default::default()
     };
     match scenario {
-        "totp" | "password-change" => {
+        "totp" | "forced-mfa" | "password-change" => {
             policy.totp = Some(Totp::new(b"12345678901234567890")?);
             policy.password_change_required = scenario == "password-change";
             // This SDK helper tests the no-MFA change contract. Its subsequent
             // sign-in explicitly forces MFA; core tests cover MFA-before-change.
-            if scenario == "password-change" {
+            if matches!(scenario, "password-change" | "forced-mfa") {
                 policy.require_mfa = false;
             }
         }
@@ -108,12 +108,17 @@ pub fn backend(directory: &Path, scenario: &str) -> Result<EntraServer> {
                 polls: AtomicUsize::new(0),
             }));
         }
-        "fido" => {
+        "fido" | "fido-stepup" => {
             let key = PKey::private_key_from_pem(&fs::read(directory.join("fido.key"))?)?;
             policy.security_keys = vec![SecurityKey {
                 credential_id: url64(b"interop-security-key"),
                 public_key_der: key.public_key_to_der()?,
-                rp_id: "login.microsoftonline.com".into(),
+                rp_id: if scenario == "fido-stepup" {
+                    "microsoftonline.com"
+                } else {
+                    "login.microsoftonline.com"
+                }
+                .into(),
                 origins: vec!["https://login.microsoftonline.com".into()],
                 user_handle: None,
                 sign_count: 0,

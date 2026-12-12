@@ -540,22 +540,6 @@ impl EntraServer {
         self.record_login(valid)?;
         Ok(valid)
     }
-    pub(super) fn auth_config_reply(&self, mut value: Value) -> Result<Reply> {
-        if value.get("apiCanary").is_none()
-            && let Some(canary) = value.get("canary").cloned()
-        {
-            value["apiCanary"] = canary;
-        }
-        // Escape '<' so configured labels cannot terminate the script element.
-        Ok(Reply::text(
-            format!(
-                "<script>$Config={};\n//]]></script>",
-                serde_json::to_string(&value)?.replace('<', "\\u003c")
-            ),
-            "text/html",
-        ))
-    }
-
     fn notification_available(&self) -> bool {
         self.authentication.provider.is_some()
             && self
@@ -765,11 +749,12 @@ impl EntraServer {
             Failure::InvalidClient,
             "login client mismatch",
         )?;
-        require(
-            self.verify_password(parameter(form, "login")?, parameter(form, "passwd")?)?,
-            Failure::InvalidGrant,
-            "invalid credentials",
-        )?;
+        if !self.verify_password(parameter(form, "login")?, parameter(form, "passwd")?)? {
+            if session.browser {
+                return self.retry_browser_login(id, session, form);
+            }
+            return Err(reject(Failure::InvalidGrant, "invalid credentials"));
+        }
         session.selection.amr = vec!["pwd".into()];
         if !self.authentication.policy.require_mfa && !session.selection.force_mfa {
             return self.finish_login(id, session);
@@ -781,6 +766,38 @@ impl EntraServer {
             return self.change_password_page(id, login);
         }
         Ok(Reply::redirect(self.code(login.selection)?))
+    }
+    pub(super) fn cancel_browser(&mut self, form: &HashMap<String, String>) -> Result<Reply> {
+        let id = parameter(form, "hpgrequestid")?;
+        let session = self
+            .sessions
+            .get(id)
+            .or_else(|| {
+                self.authentication
+                    .pending
+                    .get(id)
+                    .map(|pending| &pending.login)
+            })
+            .or_else(|| {
+                self.authentication
+                    .password_changes
+                    .get(id)
+                    .map(|change| &change.login)
+            })
+            .ok_or_else(|| reject(Failure::InvalidGrant, "unknown browser session"))?;
+        require(
+            session.browser
+                && parameter(form, "flowToken")? == session.flow
+                && parameter(form, "ctx")? == session.context
+                && parameter(form, "canary")? == session.canary,
+            Failure::InvalidGrant,
+            "browser session mismatch",
+        )?;
+        let reply = browser::error_redirect(&session.selection, "access_denied")?;
+        self.sessions.remove(id);
+        self.authentication.pending.remove(id);
+        self.authentication.password_changes.remove(id);
+        Ok(reply)
     }
     pub(super) fn start_mfa(&mut self, id: String, mut session: LoginSession) -> Result<Reply> {
         session.flow = handle()?;
@@ -814,10 +831,10 @@ impl EntraServer {
             "too many MFA sessions",
         )?;
         let login = format!("https://{}", self.config.hosts[0]);
-        let result = self.auth_config_reply(json!({"pgid":"ConvergedTFA","sessionId":id,"sFT":session.flow,"sCtx":session.context,"canary":session.canary,
+        let result = session.page(json!({"pgid":"ConvergedTFA","sessionId":id,"sFT":session.flow,"sCtx":session.context,"canary":session.canary,
             "urlPost":format!("{login}/common/SAS/ProcessAuth"),"urlBeginAuth":format!("{login}/common/SAS/BeginAuth"),
             "urlFidoLogin":format!("{login}/common/fido"),"urlResume":format!("{login}/common/login"),"iAllowedIdentities":2,
-            "arrFidoAllowList":self.fido_allow_list(),"urlEndAuth":format!("{login}/common/SAS/EndAuth"),"arrUserProofs":methods,"iMaxPollAttempts":60,"iPollingInterval":5000}))?;
+            "arrFidoAllowList":self.fido_allow_list(),"urlEndAuth":format!("{login}/common/SAS/EndAuth"),"arrUserProofs":methods,"iMaxPollAttempts":60,"iPollingInterval":5000}), Some(&self.config.user))?;
         self.authentication.pending.insert(
             id.clone(),
             MfaSession {
@@ -1086,11 +1103,17 @@ impl EntraServer {
                 Failure::InvalidGrant,
                 "TAP identity mismatch",
             )?;
-            require(
-                self.verify_tap(parameter(form, "accesspass")?)?,
-                Failure::InvalidGrant,
-                "invalid TAP",
-            )?;
+            if !self.verify_tap(parameter(form, "accesspass")?)? {
+                let login = &self.authentication.pending[&id].login;
+                if login.browser {
+                    return login.page(
+                        json!({"pgid":"ConvergedTFA","sessionId":id,"sFT":login.flow,
+                        "sCtx":login.context,"canary":login.canary,"retryMethod":"AccessPass"}),
+                        Some(&self.config.user),
+                    );
+                }
+                return Err(reject(Failure::InvalidGrant, "invalid TAP"));
+            }
             let mut pending = self
                 .authentication
                 .pending
@@ -1203,10 +1226,19 @@ impl EntraServer {
         )?;
         s.method = Some("FidoKey".into());
         let login = format!("https://{}", self.config.hosts[0]);
-        let config = json!({"sessionId":id,"sFT":s.login.flow,"sCtx":s.login.context,"canary":s.login.canary,
+        let mut config = json!({"sessionId":id,"sFT":s.login.flow,"sCtx":s.login.context,"canary":s.login.canary,
             "sFidoChallenge":s.challenge,"sCrossDomainCanary":s.transaction,"arrFidoAllowList":self.authentication.policy.security_keys.iter().filter_map(|k| unurl64(&k.credential_id).ok().map(|bytes|b64(&bytes))).collect::<Vec<_>>(),
             "urlPost":format!("{login}/common/login")});
-        self.auth_config_reply(config)
+        if s.login.browser {
+            let require_mfa = self.authentication.policy.require_mfa || s.login.selection.force_mfa;
+            let primary = s.login.selection.amr.is_empty();
+            config["browserSecurityKeys"] =
+                json!(self.authentication.policy.security_keys.iter().map(|key|
+                json!({"id":key.credential_id, "rpId":key.rp_id, "origins":key.origins,
+                       "requireUV":key.require_user_verification || (primary && require_mfa)})
+            ).collect::<Vec<_>>());
+        }
+        s.login.page(config, Some(&self.config.user))
     }
     pub(super) fn fido_login(&mut self, form: &HashMap<String, String>) -> Result<Reply> {
         self.check_mfa_limit()?;
