@@ -106,6 +106,26 @@ impl TestServer {
     /// recognizes them, even if its legacy test-support feature is enabled.
     pub fn dispatch(&mut self, request: &Request) -> Result<Reply> {
         let path = request.target.split('?').next().unwrap_or("");
+        // Chromium may load the broker callback after the test driver has
+        // captured the navigation. The landing page never reads or redeems a code.
+        if request.method == "GET"
+            && path == "/applebroker/msauth"
+            && request
+                .headers
+                .get("host")
+                .and_then(|host| host.split(':').next())
+                == Some(fixtures::HOSTS[0])
+        {
+            return Ok(Reply {
+                status: 200,
+                headers: vec![
+                    ("Content-Type".into(), "text/plain; charset=utf-8".into()),
+                    ("Cache-Control".into(), "no-store".into()),
+                    ("Referrer-Policy".into(), "no-referrer".into()),
+                ],
+                body: b"Return to the application to continue.".to_vec(),
+            });
+        }
         if request.method == "POST" && path == "/__authenticator" {
             let data: Value = serde_json::from_slice(&request.body)?;
             let mut state = self.authenticator.lock().unwrap();

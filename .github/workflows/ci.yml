@@ -94,7 +94,8 @@ jobs:
             ip link set lo up
             binary=tests/interop/target/debug/mittelblau-client-interop
             for scenario in password tap totp forced-mfa tap-stepup sms authenticator ngc voice fido fido-stepup password-change; do
-              tests/interop/run.sh "$binary" "$scenario" .browser-venv/bin/python tests/browser/sign_in.py "$binary"
+              echo "Testing browser sign-in with $scenario"
+              timeout 180s tests/interop/run.sh "$binary" "$scenario" .browser-venv/bin/python tests/browser/sign_in.py "$binary"
             done
           '
 
