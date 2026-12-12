@@ -84,7 +84,9 @@ def check_cancel(context, url, mfa=False):
     with capture_callback(page, CALLBACK) as navigation:
         button(page, "Cancel").click()
     assert parse_qs(urlsplit(navigation.value.url).query) == {"error": ["access_denied"], "state": ["cancel-state"]}
-    page.close()
+    # Keep both tabs alive until context teardown. Closing the foreground tab
+    # during a redirect can stall Chromium's navigation acknowledgement.
+    page.wait_for_url(CALLBACK + "?**", wait_until="load")
 
 
 def approve_notification(page):
@@ -102,6 +104,7 @@ def drive(page, url, scenario, pki):
     page.goto(url)
     if scenario == "password":
         check_cancel(page.context, url)
+        page.bring_to_front()
         submit(page, "Email address", "unknown@example.test", "Next")
         expect(page.get_by_role("alert")).to_contain_text("couldn't find")
         submit(page, "Email address", USER, "Next")
@@ -124,6 +127,7 @@ def drive(page, url, scenario, pki):
         if scenario in {"totp", "forced-mfa"}:
             if scenario == "totp":
                 check_cancel(page.context, url, mfa=True)
+                page.bring_to_front()
             button(page, "Authenticator code").click()
             submit(page, "Verification code", "invalid", "Verify")
             expect(page.get_by_role("alert")).to_contain_text("didn't work")
@@ -200,7 +204,8 @@ def main():
         ])
         context = browser.new_context(viewport={"width": 640, "height": 480})
         client = subprocess.Popen([binary, "browser-client", directory, scenario],
-                                  text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+                                  text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  env={**os.environ, "RUST_LOG": "off"})
         try:
             url = client.stdout.readline().strip()
             assert url.startswith(AUTHORITY + "/"), "SDK failed to start authorization"
