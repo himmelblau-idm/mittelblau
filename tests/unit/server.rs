@@ -845,6 +845,7 @@ fn anonymous_sessions_and_challenges_are_capped() -> Result<()> {
         server.sessions.insert(
             format!("session-{index}"),
             LoginSession {
+                browser: false,
                 flow: "flow".into(),
                 context: "context".into(),
                 canary: "canary".into(),

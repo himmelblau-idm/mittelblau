@@ -29,9 +29,16 @@ impl EntraServer {
         login.context = handle()?;
         login.canary = handle()?;
         let authority = format!("https://{}", self.config.hosts[0]);
-        let reply=self.auth_config_reply(json!({"pgid":"ConvergedChangePassword","sessionId":id,"sFT":login.flow,"sCtx":login.context,"canary":login.canary,
-            "urlAsyncSsprBegin":format!("{authority}/common/sspr/begin"),"urlAsyncSsprPoll":format!("{authority}/common/sspr/poll"),
-            "urlPost":format!("{authority}/common/sspr/confirm")}))?;
+        let reply = login.page(
+            json!({
+                "pgid": "ConvergedChangePassword", "sessionId": id, "sFT": login.flow,
+                "sCtx": login.context, "canary": login.canary,
+                "urlAsyncSsprBegin": format!("{authority}/common/sspr/begin"),
+                "urlAsyncSsprPoll": format!("{authority}/common/sspr/poll"),
+                "urlPost": format!("{authority}/common/sspr/confirm"),
+            }),
+            Some(&self.config.user),
+        )?;
         self.authentication.password_changes.insert(
             id,
             PasswordChange {
@@ -130,6 +137,9 @@ impl EntraServer {
                 self.access.clear();
                 self.prts.clear();
                 self.authentication.clear_pending();
+                if job.login.browser {
+                    return Ok(Reply::redirect(self.code(job.login.selection)?));
+                }
                 Reply::json(json!({"Success":true}))
             }
             _ => Err(reject(Failure::NotFound, "unknown password-change route")),

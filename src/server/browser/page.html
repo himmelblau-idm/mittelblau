@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sign in · Mittelblau</title>
+  <link rel="stylesheet" href="/common/browser/sign-in.css">
+  {{CONFIG}}
+  <script defer src="/common/browser/sign-in.js"></script>
+</head>
+<body>
+  <main>
+    <header>Mittelblau</header>
+    <p id="account" hidden></p>
+    <h1 tabindex="-1">Sign in</h1>
+    <p id="message" role="alert"></p>
+    <form method="post" id="interaction"></form>
+    <button type="button" id="cancel" class="secondary">Cancel</button>
+    <noscript>Enable JavaScript to sign in.</noscript>
+  </main>
+</body>
+</html>

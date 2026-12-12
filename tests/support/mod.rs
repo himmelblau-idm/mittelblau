@@ -129,16 +129,25 @@ pub fn fixture() -> ServerConfig {
         .into_iter()
         .map(|id| ClientConfig {
             client_id: id.into(),
-            redirect_uris: if matches!(id, "ci" | "client") {
+            redirect_uris: if id == "ci" {
+                vec![
+                    "https://example.test/callback".into(),
+                    "http://localhost:8765/callback".into(),
+                ]
+            } else if id == "client" {
                 vec!["https://example.test/callback".into()]
             } else {
-                vec![
+                let mut uris = vec![
                     "https://login.microsoftonline.com/common/oauth2/nativeclient".into(),
                     "ms-aadj-redir://auth/drs".into(),
                     "msauth://Microsoft.AAD.BrokerPlugin".into(),
                     "companyportal://com.microsoft.CompanyPortal".into(),
                     "himmelblau://Himmelblau.EntraId.BrokerPlugin".into(),
-                ]
+                ];
+                if id == "29d9ed98-a469-4536-ade2-f981bc1d605e" {
+                    uris.push("https://login.microsoftonline.com/applebroker/msauth".into());
+                }
+                uris
             },
             permissions: std::collections::HashMap::from([
                 (

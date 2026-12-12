@@ -5,6 +5,7 @@
 //! APIs; remaining protocol/integration work is tracked in docs/RESEARCH.md.
 
 pub mod authentication;
+mod browser;
 pub mod directory;
 mod graph;
 mod oauth;
@@ -309,6 +310,8 @@ impl ServerConfig {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct LoginSession {
+    #[serde(default)]
+    browser: bool,
     flow: String,
     context: String,
     canary: String,
@@ -871,6 +874,9 @@ impl EntraServer {
                     self.event("unexpected_request")?;
                 }
                 let graph = path.starts_with("/v1.0/") || path.starts_with("/beta/");
+                if let Some(reply) = browser::navigation_error(request, path, failure) {
+                    return Ok(reply);
+                }
                 if graph {
                     let status = failure.map(|kind| kind.status(true)).unwrap_or(400);
                     let code = failure
@@ -956,6 +962,10 @@ impl EntraServer {
         // to checkpointing, so forgetting a mutating path cannot lose state.
         let read_only = (request.method == "GET"
             && (lower == "/"
+                || matches!(
+                    path,
+                    "/common/browser/sign-in.js" | "/common/browser/sign-in.css"
+                )
                 || lower.ends_with("/.well-known/openid-configuration")
                 || lower.ends_with("/discovery/v2.0/keys")
                 || lower.ends_with("/discovery/keys")
@@ -976,6 +986,14 @@ impl EntraServer {
             return Ok(reply);
         }
         match (request.method.as_str(), path) {
+            ("GET", "/common/browser/sign-in.js" | "/common/browser/sign-in.css")
+                if host == self.config.hosts[0] =>
+            {
+                Ok(browser::asset(path))
+            }
+            ("POST", "/common/browser/cancel") if host == self.config.hosts[0] => {
+                self.cancel_browser(&form)
+            }
             ("GET", "/") => Reply::json(json!({})),
             ("GET", "/odc/v2.1/federationProvider") => {
                 require(
@@ -1044,6 +1062,24 @@ impl EntraServer {
                         "PKCE method requires a challenge",
                     )?;
                 }
+                let browser = request.headers.get("accept").is_some_and(|accept| {
+                    accept
+                        .split(',')
+                        .any(|part| part.trim().split(';').next() == Some("text/html"))
+                });
+                if browser {
+                    require(
+                        host == self.config.hosts[0],
+                        Failure::NotFound,
+                        "unknown login host",
+                    )?;
+                    require(
+                        query.get("response_type").is_none_or(|v| v == "code")
+                            && query.get("response_mode").is_none_or(|v| v == "query"),
+                        Failure::InvalidRequest,
+                        "browser sign-in requires a query-mode code response",
+                    )?;
+                }
                 let cookie_proofs: Vec<_> = request
                     .headers
                     .get("cookie")
@@ -1076,7 +1112,9 @@ impl EntraServer {
                     Failure::InvalidRequest,
                     "conflicting PRT credentials",
                 )?;
-                if let Some(proof) = header_proof.or(cookie_proof) {
+                let prompt = query.get("prompt").map(String::as_str);
+                let interactive = browser && matches!(prompt, Some("login" | "select_account"));
+                if let Some(proof) = header_proof.or(cookie_proof).filter(|_| !interactive) {
                     let payload = self.proof(proof, Proof::Session)?;
                     selection.amr = self
                         .prts
@@ -1102,36 +1140,30 @@ impl EntraServer {
                     }
                     return Ok(Reply::redirect(self.code(selection)?));
                 }
+                if browser && prompt == Some("none") {
+                    return browser::error_redirect(&selection, "login_required");
+                }
                 require(
                     self.sessions.len() < MAX_PENDING_ANONYMOUS,
                     Failure::InvalidGrant,
                     "too many login sessions",
                 )?;
                 let session = handle()?;
-                let flow = handle()?;
-                let context = handle()?;
-                let canary = handle()?;
-                let config = json!({"pgid":"ConvergedSignIn","sessionId":session,"sFT":flow,"sCtx":context,"canary":canary,
-                    "urlFidoLogin":format!("{login}/common/fido"),"urlResume":format!("{login}/common/login"),"iAllowedIdentities":2,
-                    "urlGetOneTimeCode":format!("{login}/common/GetOneTimeCode"),"urlSessionState":format!("{login}/common/GetSessionState"),"iMaxPollAttempts":60,
-                    "urlPost":format!("{login}/common/login"),"urlGetCredentialType":format!("{login}/common/GetCredentialType")});
-                self.sessions.insert(
-                    session,
-                    LoginSession {
-                        flow,
-                        context,
-                        canary,
-                        selection,
-                        expires: self.time()? + 300,
-                    },
-                );
-                Ok(Reply::text(
-                    format!(
-                        "<script>$Config={};\n//]]></script>",
-                        config.to_string().replace('<', "\\u003c")
-                    ),
-                    "text/html",
-                ))
+                let login_session = LoginSession {
+                    browser,
+                    flow: handle()?,
+                    context: handle()?,
+                    canary: handle()?,
+                    selection,
+                    expires: self.time()? + 300,
+                };
+                let hint = query
+                    .get("login_hint")
+                    .filter(|_| prompt != Some("select_account"));
+                let reply =
+                    login_session.sign_in_page(&login, &session, hint.map(String::as_str), None)?;
+                self.sessions.insert(session, login_session);
+                Ok(reply)
             }
             ("POST", p) if p.ends_with("/GetCredentialType") => self.credential_type(&data),
             ("POST", p) if p.starts_with("/common/sspr/") => {
@@ -1186,6 +1218,9 @@ impl EntraServer {
                 )?;
                 if !self.verify_tap(parameter(&form, "accesspass")?)? {
                     self.event("tap_rejected")?;
+                    if session.browser {
+                        return self.retry_browser_login(id, session, &form);
+                    }
                     let mut url = Url::parse(&session.selection.redirect)?;
                     url.query_pairs_mut()
                         .append_pair("error", "access_denied")
