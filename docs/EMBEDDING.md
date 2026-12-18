@@ -78,3 +78,34 @@ expensive guesses but also lets an attacker temporarily deny that client service
 including across restart. Embedders must add source-aware admission/rate limits
 at their transport boundary. The transport-independent Request has no peer
 address, and forwarded headers are not a trusted substitute.
+
+## External snapshot stores and directory-owned metadata
+
+`storage::SnapshotStore` stores opaque AES-256-GCM records using an embedder's
+atomic durable storage. The embedder must exclude concurrent writers, enforce
+record limits, and return storage errors rather than treating them as missing
+records. `enable_snapshot_store` retains the ordinary full-configuration binding.
+`enable_directory_snapshot_store` is an explicit directory-only alternative:
+attach the current credential provider and an explicit authentication policy,
+resolve current directory metadata by immutable tenant/object ID, then restore.
+UPN, display-name and group changes are permitted; immutable identity, authority
+and client consent remain authenticated. Old grants are revoked on every
+provider-backed restore. Credential replay and failure counters remain durable.
+The ciphertext format remains version 2; the directory binding is distinct from
+ordinary file snapshots and cannot be substituted for one.
+
+`update_directory_profile` applies live directory renames and memberships while
+preserving credential counters. It invalidates pending and issued grants before
+checkpointing. A failed checkpoint latches the server faulted. Callers still own
+account-policy checks before granting new authentication artifacts. The profile
+API cannot change tenant, object or device identity, authorities, or client
+consent. `set_user_attributes` additionally supports the directory's canonical
+`onPremisesSecurityIdentifier`.
+
+`set_signing_key` accepts an administrator-owned RSA key of at least 2048 bits,
+revokes existing grants, and retains its previous public key for an hour. The
+key belongs inside the encrypted snapshot. Embedders using external key
+management should compare their configured key with restored policy explicitly.
+Service authority entries may include explicit HTTPS ports; request Host must
+match a configured host and port. This permits private loopback PKI without
+impersonating public Microsoft hostnames.
